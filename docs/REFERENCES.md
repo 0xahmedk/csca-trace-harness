@@ -1,10 +1,9 @@
 # Literature index
 
-Generated from `CSCA_Reading_Tracker.xlsx`, which stays with the thesis documents
-rather than in this repository: it also holds third-party papers and supervisor
-correspondence that should not be published. This file carries the *derived*
-reading context, so a fresh checkout still knows which papers the project rests
-on and why.
+Generated from `../knowledgebase/CSCA_Reading_Tracker.xlsx`. This file is the
+derived index; the tracker itself sits in `knowledgebase/` together with the
+papers and thesis documents, which must not be published (see that directory's
+README).
 
 Regenerate from the tracker; do not hand-edit.
 
@@ -212,16 +211,12 @@ Optional · status: Not Started
   a secondary description, not from having read the paper. Treat those figures as
   unverified, as the tracker itself already flags for FRIME.
 
-## Why the papers themselves are not here
+## Where the papers themselves are
 
-The PDFs live with the thesis documents, not in this repository:
+The PDFs sit in `../knowledgebase/`, alongside the thesis documents. That directory
+cannot be published: it holds third-party papers, the university's report template,
+and supervisor correspondence.
 
-- Most are third-party publications, and redistributing them in a public repo is a
-  licensing question rather than a technical one.
-- `comments.png` is supervisor correspondence and is not for publication.
-- The mid report is still being written and carries open TODOs.
-- A papers folder in git grows history permanently; links and a tracker entry are
-  enough to re-obtain any of them.
-
-What *does* travel is the derived knowledge: which paper matters, why, and what it
-contributed — which is what a fresh checkout actually needs.
+This index exists so that the *derived* knowledge — which paper matters, why, and
+what it contributed — is readable without opening that directory, and survives if
+it is ever stripped from the repository.

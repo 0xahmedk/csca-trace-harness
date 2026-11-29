@@ -163,7 +163,11 @@ python3 orchestrator/resolve.py
 the new host — it records the LLC grouping, which determines core placement and is
 different on Intel.
 
-## 10. Related thesis context (outside this repo)
+## 10. Related thesis context
+
+The papers and thesis documents are in `../knowledgebase/`, which must not be
+published — see its README for which files and why. `../docs/REFERENCES.md` is the
+derived literature index and is safe to publish.
 
 - The base paper's venue is CORE **C**. The field's framing papers are stronger:
   Kosasih et al. SoK (AsiaCCS, A), Cook et al. (ISCA, A*), Zhao et al. (ASPLOS, A*),
