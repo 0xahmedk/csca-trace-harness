@@ -109,6 +109,22 @@ def main() -> int:
         cap = profile["perf"]["pmu_capacity"]
         log.kv("simultaneous exact counters", cap["simultaneous_exact"])
 
+        # A profile with no usable counters is what probe.py produces when it runs
+        # without permission to read the PMU. Resolving it would silently yield an
+        # empty feature set and report success, which looks identical to "this
+        # machine supports nothing" -- a very different and much worse conclusion.
+        if not cap.get("simultaneous_exact"):
+            log.result("FAIL",
+                       "host profile records no usable counters. probe.py could not "
+                       "read the PMU, most likely because counter access is blocked.")
+            log.kv("perf_event_paranoid",
+                   profile.get("sysctl", {}).get("perf_event_paranoid"))
+            log.kv("next step",
+                   "run scripts/verify_env.sh, fix what it reports, then re-run "
+                   "orchestrator/probe.py before resolving")
+            rc = 1
+            return rc
+
         results = [resolve_feature(f, profile) for f in feats]
 
         log.h("Resolution (feature spec -> this machine)")
