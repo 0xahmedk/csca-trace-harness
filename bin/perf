@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Convenience shim so `perf` works in your shell despite the Ubuntu dispatcher
+# problem documented in scripts/lib/perf.sh.
+#
+#   export PATH="/home/applivity/ahmedk/msai/midterm/csca-dataset/bin:$PATH"
+#   perf list
+#
+# Only affects shells where you set that PATH; changes nothing system-wide.
+
+set -uo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$here/../scripts/lib/perf.sh"
+
+if ! PERF=$(csca_find_perf); then
+  echo "bin/perf: no working perf binary found." >&2
+  csca_perf_diagnose >&2
+  exit 1
+fi
+
+exec "$PERF" "$@"

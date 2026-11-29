@@ -1,0 +1,183 @@
+# Portable feature specification for CSCA counter-trace collection.
+#
+# This file is MACHINE-INDEPENDENT. It says what we want to measure and which
+# concrete counter names might express it, in preference order. Which candidate
+# actually resolves is decided per-host by orchestrator/resolve.py and recorded in
+# profiles/<host>.resolved.yaml. Nothing here is host-specific.
+#
+# Source of the feature list: Ghabbara & Trifa, "A Real Time Cache Side Channel
+# Attack Detection and Mitigation Framework based on Machine Learning", ICIW 2025,
+# Table I (14 HPC features with their greedy-selection ranking).
+#
+# IMPORTANT: the base paper ran on an Intel i5-1135G7. Several of its counters are
+# Intel LLC events that do not exist on every microarchitecture. `level_verified`
+# records whether anyone has empirically confirmed, on real hardware, that the
+# resolved counter measures what the base paper intended. It is false almost
+# everywhere, and deliberately so -- an unverified assumption is worse than a
+# documented unknown.
+
+version: 1
+
+source:
+  paper: "Ghabbara & Trifa, ICIW 2025"
+  table: "Table I"
+  hardware: "Intel Core i5-1135G7 (11th gen), 4 HPC registers, 50 us sampling"
+  feature_count: 14
+
+# Notes on the base paper's own list, found while transcribing it. These are
+# observations about the published table, not claims about its results.
+transcription_notes:
+  - rank 1 "cache-references" and rank 12 "LLC-loads" both describe last-level
+    cache activity; on Intel, cache-references resolves to an LLC event.
+  - rank 2 "cache-misses" and rank 9 "LLC-misses" are likewise redundant on Intel.
+  - rank 5 "branches" and rank 14 "branch-instructions" are the same counter under
+    two names.
+  - taken literally the list therefore names fewer than 14 distinct quantities,
+    which matters because the paper's own claim is about fitting 14 features into
+    4 hardware registers.
+
+features:
+  # ---- rank 1-6: the six that fit on this host without multiplexing ----
+  - id: cache_references
+    rank: 1
+    base_paper_name: cache-references
+    meaning: References to the last-level cache
+    level: LLC
+    level_verified: false
+    candidates:
+      - {vendor: any,   event: cache-references}
+      - {vendor: intel, event: LLC-loads}
+
+  - id: cache_misses
+    rank: 2
+    base_paper_name: cache-misses
+    meaning: Misses in the last-level cache
+    level: LLC
+    level_verified: false
+    candidates:
+      - {vendor: any,   event: cache-misses}
+      - {vendor: intel, event: LLC-load-misses}
+
+  - id: cpu_cycles
+    rank: 3
+    base_paper_name: CPU-cycles
+    meaning: Core clock cycles
+    level: core
+    level_verified: true
+    candidates:
+      - {vendor: any, event: cpu-cycles}
+
+  - id: instructions
+    rank: 4
+    base_paper_name: instructions
+    meaning: Retired instructions
+    level: core
+    level_verified: true
+    candidates:
+      - {vendor: any, event: instructions}
+
+  - id: branches
+    rank: 5
+    base_paper_name: branches
+    meaning: Retired branch instructions
+    level: core
+    level_verified: true
+    candidates:
+      - {vendor: any, event: branches}
+
+  - id: branch_misses
+    rank: 6
+    base_paper_name: branch-misses
+    meaning: Mispredicted branch instructions
+    level: core
+    level_verified: true
+    candidates:
+      - {vendor: any, event: branch-misses}
+
+  # ---- rank 7-8: L1 misses ----
+  - id: l1_dcache_load_misses
+    rank: 7
+    base_paper_name: L1-dcache-load-misses
+    meaning: L1 data-cache load misses
+    level: L1
+    level_verified: false
+    candidates:
+      - {vendor: any, event: L1-dcache-load-misses}
+
+  - id: l1_icache_load_misses
+    rank: 8
+    base_paper_name: L1-icache-load-misses
+    meaning: L1 instruction-cache load misses
+    level: L1
+    level_verified: false
+    candidates:
+      - {vendor: any, event: L1-icache-load-misses}
+
+  # ---- rank 9, 11, 12: the LLC counters that do not exist on every PMU ----
+  - id: llc_misses
+    rank: 9
+    base_paper_name: LLC-misses
+    meaning: Last-level cache misses
+    level: LLC
+    level_verified: false
+    candidates:
+      - {vendor: intel, event: LLC-misses}
+    notes: >
+      No AMD equivalent is listed because none has been established. Zen 2 exposes
+      no amd_l3 uncore PMU and no LLC alias in perf's cache class, so on that
+      microarchitecture this feature is expected to be unreachable. Whether the
+      generic cache-misses counter already counts at LLC level there is an open
+      question for the cache-level characterisation experiment.
+
+  - id: itlb_load_misses
+    rank: 10
+    base_paper_name: iTLB-load-misses
+    meaning: Instruction TLB load misses
+    level: TLB
+    level_verified: false
+    candidates:
+      - {vendor: any, event: iTLB-load-misses}
+
+  - id: llc_store_misses
+    rank: 11
+    base_paper_name: LLC-store-misses
+    meaning: Last-level cache store misses
+    level: LLC
+    level_verified: false
+    candidates:
+      - {vendor: intel, event: LLC-store-misses}
+    notes: >
+      As llc_misses: no established equivalent outside Intel.
+
+  - id: llc_loads
+    rank: 12
+    base_paper_name: LLC-loads
+    meaning: Last-level cache loads
+    level: LLC
+    level_verified: false
+    candidates:
+      - {vendor: intel, event: LLC-loads}
+    notes: >
+      As llc_misses: no established equivalent outside Intel.
+
+  # ---- rank 13-14 ----
+  - id: dtlb_load_misses
+    rank: 13
+    base_paper_name: dTLB-load-misses
+    meaning: Data TLB load misses
+    level: TLB
+    level_verified: false
+    candidates:
+      - {vendor: any, event: dTLB-load-misses}
+
+  - id: branch_instructions
+    rank: 14
+    base_paper_name: branch-instructions
+    meaning: Retired branch instructions (same counter as rank 5)
+    level: core
+    level_verified: true
+    candidates:
+      - {vendor: any, event: branch-instructions}
+    notes: >
+      Redundant with rank 5 "branches": both resolve to the same architectural
+      event. Retained here so the transcription matches the published table.
