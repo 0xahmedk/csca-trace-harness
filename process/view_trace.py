@@ -33,6 +33,8 @@ RAW = REPO_ROOT / "data" / "raw"
 
 def resolve(target: Path) -> tuple[Path, Path | None]:
     """Accept a session directory or a trace file; return (trace, session_json)."""
+    if not target.exists():
+        raise SystemExit(f"no such session or trace file: {target}")
     if target.is_dir():
         trace = target / "counters.bin"
         side = target / "session.json"
