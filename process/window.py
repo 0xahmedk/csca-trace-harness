@@ -179,6 +179,10 @@ def main() -> int:
 
     dirs = [Path(s) for s in args.session]
     if args.all or not dirs:
+        # data/ is gitignored, so a fresh checkout has no recordings yet.
+        if not RAW.is_dir():
+            print(f"no recordings yet: {RAW} does not exist")
+            return 1
         dirs = sorted(p for p in RAW.iterdir()
                       if p.is_dir() and (p / "counters.bin").exists())
     if not dirs:

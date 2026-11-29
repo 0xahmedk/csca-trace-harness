@@ -162,6 +162,12 @@ def main() -> int:
 
     targets: list[Path] = []
     if args.all:
+        # data/ is gitignored, so a fresh checkout has no recordings yet.
+        if not RAW.is_dir():
+            print(f"no recordings yet: {RAW} does not exist")
+            print("  collect some with: python3 orchestrator/collect.py "
+                  "--benign 1 --attack 1 --duration 60")
+            return 1
         targets = sorted(p for p in RAW.iterdir()
                          if p.is_dir() and (p / "counters.bin").exists())
         if not targets:
