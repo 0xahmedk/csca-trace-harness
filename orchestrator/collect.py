@@ -42,8 +42,22 @@ ATTACKER = REPO_ROOT / "workloads" / "attack" / "fr_attacker"
 RAW = REPO_ROOT / "data" / "raw"
 SHM = "/dev/shm/csca_victim"
 
+# Fallback only. The default event set is the host's resolved v1 feature set
+# (orchestrator/resolve.py), so a session records every counter this PMU can
+# carry at once rather than the six-counter AMD subset. This literal is used only
+# when no resolved profile exists for the host.
 DEFAULT_EVENTS = ("cache-references,cache-misses,cpu-cycles,"
                   "instructions,branches,branch-misses")
+
+
+def resolved_events(profile_path: Path) -> str | None:
+    """The host's v1 feature set as a comma list, or None if not resolved yet."""
+    resolved = profile_path.with_name(profile_path.stem + ".resolved.yaml")
+    if not resolved.exists():
+        return None
+    data = yaml.safe_load(resolved.read_text())
+    feats = data.get("v1_feature_set") or []
+    return ",".join(feats) or None
 
 # An attacker below this is not separating the victim's line from the flushed
 # rest, so the trace cannot be labelled an attack. Chance is 1/256 = 0.39%.
@@ -153,12 +167,10 @@ def run_session(log: Logger, *, session_type: str, duration: float, events: str,
         aout, _ = aproc.communicate(timeout=duration + 60)
         attacker_rc = aproc.returncode
         episode_end_ns = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9)
-        # The attacker starts after the victim, so it must also stop before it, or
-        # the episode runs past the end of the trace and the last windows cannot be
-        # labelled. Clamp as well as shorten, in case of scheduling slippage.
-        if trace.exists():
-            h = json.loads(trace.with_suffix(".bin.json").read_text())
-            episode_end_ns = min(episode_end_ns, h.get("t_end_ns", episode_end_ns))
+        # The episode is clamped to the trace's end below, once the victim has
+        # exited and written its header. It cannot be read here: the victim is
+        # still running (it outlives the attacker by design) and writes the
+        # .json only on exit, so reading it now raises FileNotFoundError.
         for line in aout.splitlines():
             if "matched the secret" in line:
                 try:
@@ -183,6 +195,13 @@ def run_session(log: Logger, *, session_type: str, duration: float, events: str,
         return {"session_id": sid, "status": "discarded", "session_type": session_type}
 
     header = json.loads(trace.with_suffix(".bin.json").read_text()) if trace.exists() else {}
+
+    # Now that the victim has exited and written its header, clamp the episode end
+    # to the trace end: the attacker stops before the victim, but scheduling
+    # slippage could still push the recorded timestamp past the last sample, which
+    # would leave the final windows unlabelable.
+    if session_type == "attack" and header and episode_end_ns is not None:
+        episode_end_ns = min(episode_end_ns, header.get("t_end_ns", episode_end_ns))
 
     # Guard: the episode timestamps and the trace must share a clock and a unit.
     # If they do not, every window lands outside every episode and an entire attack
@@ -242,7 +261,8 @@ def main() -> int:
     ap.add_argument("--attack", type=int, default=1)
     ap.add_argument("--duration", type=float, default=60.0)
     ap.add_argument("--interval-us", type=int, default=50)
-    ap.add_argument("--events", default=DEFAULT_EVENTS)
+    ap.add_argument("--events", default=None,
+                    help="comma list; default is the host's resolved v1 feature set")
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--keep-failed", action="store_true")
     args = ap.parse_args()
@@ -258,12 +278,26 @@ def main() -> int:
         host = yaml.safe_load(profs[-1].read_text())
         victim_cpu, attacker_cpu = pick_placement(host)
 
+        # Default to the counters resolve.py confirmed fit this PMU. Fall back to
+        # the six-counter literal only when the host has not been resolved.
+        events = args.events
+        events_source = "--events"
+        if events is None:
+            events = resolved_events(profs[-1])
+            events_source = f"resolved: {profs[-1].stem}.resolved.yaml"
+            if events is None:
+                events = DEFAULT_EVENTS
+                events_source = "built-in fallback (host not resolved)"
+        args.events = events
+
         log.h("Plan")
         log.kv("host profile", profs[-1])
         log.kv("llc groups", host["caches"]["llc_groups"])
         log.kv("victim cpu", victim_cpu)
         log.kv("attacker cpu", attacker_cpu)
-        log.kv("events", args.events)
+        log.kv("events", f"{events}")
+        log.kv("events source", events_source)
+        log.kv("event count", str(len(events.split(","))))
         log.kv("interval", f"{args.interval_us} us")
         log.kv("sessions", f"{args.benign} benign, {args.attack} attack")
 

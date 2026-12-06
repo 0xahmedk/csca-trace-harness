@@ -165,8 +165,44 @@ def _pct_from_line(line: str) -> float | None:
         return None
 
 
+def group_counts(perf: str, events: list[str], duration: float = 0.1) -> bool:
+    """True if every event counts when requested as ONE scheduling group.
+
+    A brace group is all-or-nothing: the kernel schedules every member together
+    or none of them, so this is a direct test of whether the set fits the PMU.
+    Output is parsed per line; perf exits 0 when the group did not count.
+    """
+    if not events:
+        return True
+    r = subprocess.run([perf, "stat", "-x,", "-e", "{" + ",".join(events) + "}",
+                        "--", "sleep", str(duration)],
+                       capture_output=True, text=True, timeout=120)
+    lines = [l for l in (r.stdout + r.stderr).splitlines() if l.count(",") >= 3]
+    counted = [l for l in lines if re.match(r"^\d", l)]
+    return len(lines) == len(events) and len(counted) == len(events)
+
+
+def fit_group(perf: str, events: list[str]) -> list[str]:
+    """Greedily fit events into one group, in the order given.
+
+    Each event is kept only if the group still counts with it added, so earlier
+    (higher-ranked) events always win. This respects constraints a counter total
+    cannot express: fixed-function counters (Intel cycles/instructions), and the
+    two offcore-response MSRs that every Intel LLC-* generic event competes for.
+    """
+    fitted: list[str] = []
+    for ev in events:
+        if group_counts(perf, fitted + [ev]):
+            fitted.append(ev)
+    return fitted
+
+
 def probe_group(perf: str, events: list[str], duration: float = 0.3) -> dict[str, float | None]:
-    """Run all events in one group; return {requested_event: ran_pct}.
+    """Run all events together, ungrouped; return {requested_event: ran_pct}.
+
+    The events are NOT a scheduling group, so the kernel multiplexes them and
+    which ones get full time depends on its rotation, not on what fits. Use
+    fit_group() for capacity; this is informational only.
 
     ran_pct is None when the counter produced no data at all -- perf reports that
     as "<not counted>" (never scheduled onto a counter) or "<not supported>" (not

@@ -54,7 +54,7 @@ def resolve_feature(feature: dict, profile: dict) -> dict:
                 "event": event,
                 "via_vendor": cand.get("vendor", "any"),
                 "status": status,
-                "counter_time": "exact" if event in full_time else "no data at all",
+                "counter_time": "exact" if event in full_time else "does not fit alongside higher ranks",
                 "level": feature.get("level"),
                 "level_verified": feature.get("level_verified", False),
                 "notes": feature.get("notes", "").strip(),
@@ -142,7 +142,7 @@ def main() -> int:
         log.h("Summary")
         log.kv("resolved with exact counts", f"{len(ok)}/{len(results)}")
         if starved:
-            log.kv("resolved but never scheduled", ", ".join(r["event"] for r in starved))
+            log.kv("resolved but do not fit in the group", ", ".join(r["event"] for r in starved))
         if gone:
             log.kv("unavailable on this host", ", ".join(r["base_paper_name"] for r in gone))
 
