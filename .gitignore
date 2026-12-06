@@ -39,3 +39,7 @@ __pycache__/
 .DS_Store
 workloads/attack/fr_diag
 workloads/charac/prefetch_probe
+
+# Third-party papers (reading library) and thesis deliverables: never committed.
+knowledgebase/papers/
+reports/
