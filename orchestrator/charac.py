@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import subprocess
 import sys
 from datetime import datetime
@@ -35,28 +36,63 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from csca_common import REPO_ROOT, Logger, find_perf  # noqa: E402
 
-# Working sets chosen from the measured latency curve (see docs/). Each sits well
-# inside one level and well clear of the next, so the step between two adjacent
-# workloads is unambiguous.
-WORKLOADS = [
-    # name,      kb,     expected residence
-    ("control",  16,     "no memory traffic"),
-    ("l1",       16,     "L1d (32K)"),
-    ("l2",       256,    "L2 (512K)"),
-    ("l3",       2048,   "L3 (4096K per LLC group)"),
-    ("dram",     32768,  "beyond L3"),
-]
+def cache_sizes_kb(cpu: int) -> dict[str, int]:
+    """{'L1d', 'L2', 'L3'} sizes in KB for one CPU, from sysfs.
 
-# Split across two passes because the PMU can only carry six counters at once.
-# Cross-pass comparison is legitimate HERE and only here: the workloads are
-# deterministic and repeatable, so repeated executions are directly comparable.
-# It would NOT be legitimate for per-sample trace features, where the two passes
-# are different executions that cannot be aligned sample-by-sample.
+    The L3 figure is the slice this CPU's LLC group can use, which is what a
+    working set pinned here competes for.
+    """
+    out: dict[str, int] = {}
+    for idx in sorted(Path(f"/sys/devices/system/cpu/cpu{cpu}/cache").glob("index*")):
+        level = (idx / "level").read_text().strip()
+        ctype = (idx / "type").read_text().strip()
+        size = (idx / "size").read_text().strip()
+        kb = int(size.rstrip("KMG")) * {"K": 1, "M": 1024, "G": 1024 * 1024}[size[-1]]
+        if level == "1" and ctype == "Data":
+            out["L1d"] = kb
+        elif level in ("2", "3") and ctype == "Unified":
+            out[f"L{level}"] = kb
+    missing = {"L1d", "L2", "L3"} - out.keys()
+    if missing:
+        raise SystemExit(f"cpu{cpu}: no sysfs size for {', '.join(sorted(missing))}")
+    return out
+
+
+def workloads_for(sizes: dict[str, int]) -> list[tuple[str, int, str]]:
+    """Working sets placed between this host's cache levels.
+
+    Each sits well inside one level and well clear of the next, so the step
+    between two adjacent workloads is unambiguous. Derived rather than fixed
+    because the levels differ by vendor: on Zen 2 this gives 16K/256K/1448K/32M
+    (the sizes the AMD study used, bar L3), on Tiger Lake 24K/640K/5608K/192M.
+    The L3 point is the geometric mean of L2 and L3, the furthest point from
+    both boundaries on a log scale; the DRAM point is 8x L3 so a non-inclusive
+    L3 plus L2 cannot hold any meaningful part of it.
+    """
+    l1, l2, l3 = sizes["L1d"], sizes["L2"], sizes["L3"]
+    return [
+        # name,      kb,                      expected residence
+        ("control",  l1 // 2,                 "no memory traffic"),
+        ("l1",       l1 // 2,                 f"L1d ({l1}K)"),
+        ("l2",       l2 // 2,                 f"L2 ({l2}K)"),
+        ("l3",       int(math.sqrt(l2 * l3)), f"L3 ({l3}K)"),
+        ("dram",     l3 * 8,                  "beyond L3"),
+    ]
+
+
+# Split across two passes so each fits the smallest PMU this has run on (Zen 2,
+# six counters, no fixed ones). Cross-pass comparison is legitimate HERE and only
+# here: the workloads are deterministic and repeatable, so repeated executions
+# are directly comparable. It would NOT be legitimate for per-sample trace
+# features, where the two passes are different executions that cannot be aligned
+# sample-by-sample. LLC-* report "no data" where the PMU lacks them (Zen 2); on
+# Intel they compete for two offcore-response MSRs, so at most two go together.
 GROUPS = {
     "primary": ["cache-references", "cache-misses", "cpu-cycles",
                 "instructions", "branches", "branch-misses"],
     "extras": ["L1-dcache-load-misses", "L1-icache-load-misses",
-               "iTLB-load-misses", "dTLB-load-misses"],
+               "iTLB-load-misses", "dTLB-load-misses",
+               "LLC-loads", "LLC-misses"],
 }
 
 WORKLOAD_BIN = REPO_ROOT / "workloads" / "charac" / "memwalk"
@@ -124,10 +160,13 @@ def main() -> int:
         log.kv("pinned cpu", args.cpu)
         log.kv("target accesses/point", f"{args.target_accesses:,}")
         log.kv("workload", str(WORKLOAD_BIN))
+        sizes = cache_sizes_kb(args.cpu)
+        log.kv("caches (KB)", "  ".join(f"{k}={v}" for k, v in sizes.items()))
+        workloads = workloads_for(sizes)
 
         rows: list[dict] = []
 
-        for name, kb, residence in WORKLOADS:
+        for name, kb, residence in workloads:
             lines = kb * 1024 // 64
             passes = max(1, args.target_accesses // lines)
             mode = "control" if name == "control" else "chase"
@@ -172,7 +211,7 @@ def main() -> int:
             w.writerows(rows)
 
         # ---- derived view: per-access rate of each counter by working set ----
-        names = [w[0] for w in WORKLOADS]
+        names = [w[0] for w in workloads]
         by_event: dict[str, dict[str, float | None]] = {}
         for r in rows:
             by_event.setdefault(r["event"], {})[r["workload"]] = r["per_access"]
@@ -185,8 +224,10 @@ def main() -> int:
             # level the counter can actually see.
             step = "-"
             numeric = [(n, v) for n, v in zip(names, vals) if v is not None and v > 0]
+            # Doubling alone is not a step: 0.0003 -> 0.0011 per access doubles
+            # and is noise. A real boundary adds a material count per access.
             for (n0, v0), (n1, v1) in zip(numeric, numeric[1:]):
-                if v1 > max(v0, 1e-12) * 2.0:
+                if v1 > max(v0, 1e-12) * 2.0 and v1 - v0 >= 0.1:
                     step = f"{n0} -> {n1}"
                     break
             cells = ["n/a" if v is None else f"{v:.4f}" for v in vals]
