@@ -76,8 +76,23 @@ def label_windows(t_ns: list[int], session: dict, window: int, stride: int,
     return starts, labels, counts
 
 
+def is_standard_60s(session_dir: Path) -> bool:
+    """True for a standard-tools (external perfcollect) 60 s session — the P+P/F+R
+    matrix — excluding the 10 s validation runs and the old self-sampling pilot."""
+    sc = session_dir / "session.json"
+    if not sc.exists():
+        return False
+    try:
+        d = json.loads(sc.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (d.get("collection") == "external_perfcollect_on_victim_pid"
+            and float(d.get("duration_s", -1)) == 60.0)
+
+
 def window_session(session_dir: Path, window: int = 50, stride: int = 25,
-                   guard_ms: float = 100.0, warmup_s: float = 2.0) -> dict | None:
+                   guard_ms: float = 100.0, warmup_s: float = 2.0,
+                   out_dir: Path = OUT) -> dict | None:
     trace_path = session_dir / "counters.bin"
     sidecar_path = session_dir / "session.json"
     if not trace_path.exists() or not sidecar_path.exists():
@@ -103,8 +118,8 @@ def window_session(session_dir: Path, window: int = 50, stride: int = 25,
     X = cols[idx].astype(np.float32)          # (n_windows, window, n_events)
     y = np.array(labels, dtype=np.int8)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    out_path = OUT / f"{session_dir.name}.npz"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{session_dir.name}.npz"
     np.savez_compressed(
         out_path, X=X, y=y,
         events=np.array(tr.events), window=window, stride=stride,
@@ -171,6 +186,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", action="append", default=[])
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--standard", action="store_true",
+                    help="only standard-tools 60 s sessions (the matrix)")
+    ap.add_argument("--out", default=str(OUT), help="output dir for .npz")
     ap.add_argument("--window", type=int, default=50)
     ap.add_argument("--stride", type=int, default=25)
     ap.add_argument("--guard-ms", type=float, default=100.0)
@@ -185,13 +203,16 @@ def main() -> int:
             return 1
         dirs = sorted(p for p in RAW.iterdir()
                       if p.is_dir() and (p / "counters.bin").exists())
+        if args.standard:
+            dirs = [d for d in dirs if is_standard_60s(d)]
     if not dirs:
         print("no sessions found under data/raw/")
         return 1
 
     results = []
     for d in dirs:
-        r = window_session(d, args.window, args.stride, args.guard_ms, args.warmup_s)
+        r = window_session(d, args.window, args.stride, args.guard_ms, args.warmup_s,
+                           out_dir=Path(args.out))
         if r:
             results.append(r)
 
@@ -200,7 +221,7 @@ def main() -> int:
         return 1
 
     summarise(results)
-    print(f"\nwrote {len(results)} file(s) to {OUT}")
+    print(f"\nwrote {len(results)} file(s) to {args.out}")
     return 0
 
 
