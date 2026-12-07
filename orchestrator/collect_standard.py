@@ -50,16 +50,36 @@ RAW = REPO_ROOT / "data" / "raw"
 LOAD_KEY = "2b7e151628aed2a6abf7158809cf4f3c"  # AES-128 key for the FL load, any value
 
 
+def smt_sibling(cpu: int) -> int | None:
+    """The other hardware thread on cpu's physical core, or None if no SMT."""
+    try:
+        sibs = cpus_in_group(Path(
+            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip())
+    except OSError:
+        return None
+    others = [c for c in sibs if c != cpu]
+    return others[0] if others else None
+
+
 def placement(host: dict) -> dict:
-    """victim, attacker (co-located, same LLC group), a collector core off the
-    victim, and the remaining physical cores for the Full-Load benign apps."""
-    victim_cpu, attacker_cpu = pick_placement(host)
+    """Prime+Probe on this AES victim is a same-core attack: the T-tables are L1
+    resident, so the attacker must share the victim's L1 (its SMT sibling) to
+    contend. L1/L2 are private per physical core and the victim never reaches L3,
+    so a cross-core P+P touches nothing. (Cross-core contention on this victim is
+    Flush+Reload's job, via shared pages.) The collector and the Full-Load benign
+    apps go on other physical cores so they do not perturb the victim's own L1/L2.
+    """
+    victim_cpu, _ = pick_placement(host)
     group = cpus_in_group(host["caches"]["llc_groups"][0])
     phys = physical_cores(group)
-    collector_cpu = next((c for c in phys if c not in (victim_cpu, attacker_cpu)), victim_cpu)
-    load_cpus = [c for c in phys if c not in (victim_cpu, attacker_cpu, collector_cpu)]
+    sibling = smt_sibling(victim_cpu)
+    attacker_cpu = sibling if sibling is not None else next(c for c in phys if c != victim_cpu)
+    busy = {victim_cpu, attacker_cpu, sibling}
+    collector_cpu = next((c for c in phys if c not in busy), victim_cpu)
+    busy.add(collector_cpu)
+    load_cpus = [c for c in phys if c not in busy]
     return {"victim": victim_cpu, "attacker": attacker_cpu,
-            "collector": collector_cpu, "load": load_cpus}
+            "collector": collector_cpu, "load": load_cpus, "pp_level": 1}
 
 
 def start_fl_load(load_cpus: list[int], tmp: Path) -> list[subprocess.Popen]:
@@ -126,7 +146,7 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
             "--pid", "", "--events", events, "--interval-us", str(interval_us),
             "--exclude-kernel", "--duration", str(duration), "--out", str(trace)]
     acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER),
-            "--duration", str(attacker_dur)]
+            "--level", str(place.get("pp_level", 1)), "--duration", str(attacker_dur)]
 
     log.h(f"Session {sid}")
     log.kv("condition", f"{condition}  ({'benign apps on other cores' if condition=='FL' else 'idle'})")
