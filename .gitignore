@@ -45,3 +45,6 @@ knowledgebase/papers/
 reports/
 workloads/victim/aes_victim
 workloads/attack/pp_attacker
+workloads/victim/libaes_fr.so
+workloads/victim/fr_victim
+workloads/attack/fr_mastik

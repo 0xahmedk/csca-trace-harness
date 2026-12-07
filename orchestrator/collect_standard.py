@@ -42,12 +42,42 @@ from csca_common import REPO_ROOT, Logger  # noqa: E402
 from collect import pick_placement, physical_cores, cpus_in_group, sha256_file, \
     resolved_events, DEFAULT_EVENTS  # noqa: E402
 
-VICTIM = REPO_ROOT / "workloads" / "victim" / "aes_victim"
-ATTACKER = REPO_ROOT / "workloads" / "attack" / "pp_attacker"
+VICTIM_PP = REPO_ROOT / "workloads" / "victim" / "aes_victim"     # P+P: MiBench AES
+VICTIM_FR = REPO_ROOT / "workloads" / "victim" / "fr_victim"      # F+R: shared-lib AES
+ATTACKER_PP = REPO_ROOT / "workloads" / "attack" / "pp_attacker"
+ATTACKER_FR = REPO_ROOT / "workloads" / "attack" / "fr_mastik"
+LIBAES_FR = REPO_ROOT / "workloads" / "victim" / "libaes_fr.so"   # F+R shared target
 PERF = REPO_ROOT / "collector" / "perfcollect"
 RIJNDAEL = REPO_ROOT / "third_party" / "mibench" / "security" / "rijndael" / "rijndael"
 RAW = REPO_ROOT / "data" / "raw"
 LOAD_KEY = "2b7e151628aed2a6abf7158809cf4f3c"  # AES-128 key for the FL load, any value
+FR_TABLE_SYMBOL = "Te0"   # the AES forward T-table Flush+Reload targets
+
+
+def te0_file_offset(lib: Path, symbol: str = FR_TABLE_SYMBOL) -> int:
+    """File offset of `symbol` in the shared library, for map_offset.
+
+    objdump -t gives the symbol's virtual address; map_offset wants the byte
+    offset in the file. They differ by the hosting section's (addr - offset), so
+    translate via readelf's section headers rather than assuming they are equal.
+    """
+    import re
+    syms = subprocess.run(["objdump", "-t", str(lib)], capture_output=True, text=True).stdout
+    vaddr = None
+    for line in syms.splitlines():
+        parts = line.split()
+        if parts and parts[-1] == symbol and len(parts) >= 2:
+            vaddr = int(parts[0], 16)
+    if vaddr is None:
+        raise SystemExit(f"{symbol} not found in {lib}")
+    secs = subprocess.run(["readelf", "-SW", str(lib)], capture_output=True, text=True).stdout
+    for line in secs.splitlines():
+        if ".rodata" in line:
+            m = re.search(r"\.rodata\s+\w+\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+            if m:
+                addr, off = int(m.group(1), 16), int(m.group(2), 16)
+                return vaddr - addr + off
+    raise SystemExit(f"no .rodata section in {lib}")
 
 
 def smt_sibling(cpu: int) -> int | None:
@@ -61,25 +91,30 @@ def smt_sibling(cpu: int) -> int | None:
     return others[0] if others else None
 
 
-def placement(host: dict) -> dict:
-    """Prime+Probe on this AES victim is a same-core attack: the T-tables are L1
-    resident, so the attacker must share the victim's L1 (its SMT sibling) to
-    contend. L1/L2 are private per physical core and the victim never reaches L3,
-    so a cross-core P+P touches nothing. (Cross-core contention on this victim is
-    Flush+Reload's job, via shared pages.) The collector and the Full-Load benign
-    apps go on other physical cores so they do not perturb the victim's own L1/L2.
+def placement(host: dict, attack: str) -> dict:
+    """Where victim, attacker, collector and Full-Load apps go — by attack type.
+
+    prime_probe is a same-core attack on this victim: the T-tables are L1 resident
+    and the victim never reaches L3, so the attacker must share the victim's L1 —
+    its SMT sibling. flush_reload is cross-core: it evicts the shared T-table line
+    through the inclusive L3, so the attacker sits on a different physical core
+    (co-located in the LLC group) and the SMT sibling is left idle. Collector and
+    FL apps always go on other physical cores so they don't perturb the victim.
     """
-    victim_cpu, _ = pick_placement(host)
+    victim_cpu, cross_cpu = pick_placement(host)
     group = cpus_in_group(host["caches"]["llc_groups"][0])
     phys = physical_cores(group)
     sibling = smt_sibling(victim_cpu)
-    attacker_cpu = sibling if sibling is not None else next(c for c in phys if c != victim_cpu)
+    if attack == "prime_probe":
+        attacker_cpu = sibling if sibling is not None else cross_cpu
+    else:  # flush_reload: different physical core, sibling idle
+        attacker_cpu = cross_cpu
     busy = {victim_cpu, attacker_cpu, sibling}
     collector_cpu = next((c for c in phys if c not in busy), victim_cpu)
     busy.add(collector_cpu)
     load_cpus = [c for c in phys if c not in busy]
     return {"victim": victim_cpu, "attacker": attacker_cpu,
-            "collector": collector_cpu, "load": load_cpus, "pp_level": 1}
+            "collector": collector_cpu, "load": load_cpus}
 
 
 def start_fl_load(load_cpus: list[int], tmp: Path) -> list[subprocess.Popen]:
@@ -118,13 +153,14 @@ def stop_procs(procs: list[subprocess.Popen]) -> None:
                 pass
 
 
-def run_session(log: Logger, *, condition: str, stype: str, duration: float,
+def run_session(log: Logger, *, attack: str, condition: str, stype: str, duration: float,
                 events: str, interval_us: int, place: dict, seed: int,
-                sleep_us: int, batch: int) -> dict:
+                sleep_us: int, batch: int, fr_offset: int) -> dict:
     is_attack = (stype == "VA")
     label_type = "attack" if is_attack else "benign"
     stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-    sid = f"{stamp}_{condition}_{stype}_s{seed}"
+    short = "pp" if attack == "prime_probe" else "fr"
+    sid = f"{stamp}_{short}_{condition}_{stype}_s{seed}"
     outdir = RAW / sid
     outdir.mkdir(parents=True, exist_ok=True)
     trace = outdir / "counters.bin"
@@ -136,7 +172,8 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
     victim_dur = duration + 3.0
     attacker_dur = max(1.0, duration - 3.0)
 
-    vcmd = ["taskset", "-c", str(place["victim"]), str(VICTIM),
+    victim_bin = VICTIM_PP if attack == "prime_probe" else VICTIM_FR
+    vcmd = ["taskset", "-c", str(place["victim"]), str(victim_bin),
             "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
     # --exclude-kernel: count the victim's user-space only. Including kernel would
     # fold in interrupt and scheduler activity (and the collector's own IPIs),
@@ -145,8 +182,13 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
     pcmd = ["taskset", "-c", str(place["collector"]), str(PERF),
             "--pid", "", "--events", events, "--interval-us", str(interval_us),
             "--exclude-kernel", "--duration", str(duration), "--out", str(trace)]
-    acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER),
-            "--level", str(place.get("pp_level", 1)), "--duration", str(attacker_dur)]
+    if attack == "prime_probe":
+        acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER_PP),
+                "--level", "1", "--duration", str(attacker_dur)]
+    else:
+        acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER_FR),
+                "--lib", str(LIBAES_FR), "--offset", str(fr_offset),
+                "--lines", "16", "--duration", str(attacker_dur)]
 
     log.h(f"Session {sid}")
     log.kv("condition", f"{condition}  ({'benign apps on other cores' if condition=='FL' else 'idle'})")
@@ -199,7 +241,7 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
         "session_id": sid,
         "session_type": label_type,          # 'benign'/'attack' — what window.py reads
         "load_condition": condition,          # NL / FL
-        "attack_type": "prime_probe" if is_attack else None,
+        "attack_type": attack if is_attack else None,
         "collection": "external_perfcollect_on_victim_pid",
         "seed": seed,
         "duration_s": duration,
@@ -215,9 +257,9 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
         "victim_started_utc": vstart,
         "victim_ended_utc": vend,
         "episodes": ([{"index": 0, "start_ns": episode_start_ns, "end_ns": episode_end_ns,
-                       "attack": "prime_probe", "hit_rate_pct": None}]
+                       "attack": attack, "hit_rate_pct": None}]
                      if is_attack else []),
-        "attack_hit_rate_pct": None,          # P+P has no hit rate; effect seen in counters
+        "attack_hit_rate_pct": None,          # no hit rate; effect is seen in the counters
         "status": "complete" if ok else "failed",
     }
     (outdir / "session.json").write_text(json.dumps(sidecar, indent=2))
@@ -257,15 +299,26 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20000)
     ap.add_argument("--victim-sleep-us", type=int, default=0, help="victim throttle (0=busy)")
     ap.add_argument("--victim-batch", type=int, default=4096)
+    ap.add_argument("--attack", default="prime_probe",
+                    choices=["prime_probe", "flush_reload"],
+                    help="attack for the VA sessions")
     args = ap.parse_args()
 
     log = Logger("collect_standard", "phase3")
     rc = 0
     try:
-        for b in (VICTIM, ATTACKER, PERF, RIJNDAEL):
+        victim_bin = VICTIM_PP if args.attack == "prime_probe" else VICTIM_FR
+        attacker_bin = ATTACKER_PP if args.attack == "prime_probe" else ATTACKER_FR
+        need = [victim_bin, attacker_bin, PERF, RIJNDAEL]
+        fr_offset = 0
+        if args.attack == "flush_reload":
+            need.append(LIBAES_FR)
+        for b in need:
             if not b.exists():
                 log.result("FAIL", f"missing {b}; build it (make, make -C workloads standard)")
                 return 1
+        if args.attack == "flush_reload":
+            fr_offset = te0_file_offset(LIBAES_FR)
 
         profs = [p for p in sorted((REPO_ROOT / "profiles").glob("*.yaml"))
                  if not p.name.endswith(".resolved.yaml")]
@@ -273,13 +326,16 @@ def main() -> int:
             log.result("FAIL", "no host profile; run orchestrator/probe.py")
             return 1
         host = yaml.safe_load(profs[-1].read_text())
-        place = placement(host)
+        place = placement(host, args.attack)
 
         events = args.events or resolved_events(profs[-1]) or DEFAULT_EVENTS
         conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
         types = [t.strip() for t in args.types.split(",") if t.strip()]
 
         log.h("Plan")
+        log.kv("attack", args.attack
+               + ("  (same-core L1; attacker on victim's SMT sibling)" if args.attack == "prime_probe"
+                  else f"  (cross-core LLC; Te0 file offset 0x{fr_offset:x})"))
         log.kv("host profile", profs[-1].name)
         log.kv("events", events)
         log.kv("placement", place)
@@ -292,9 +348,10 @@ def main() -> int:
             for stype in types:
                 for i in range(args.runs):
                     results.append(run_session(
-                        log, condition=cond, stype=stype, duration=args.duration,
+                        log, attack=args.attack, condition=cond, stype=stype, duration=args.duration,
                         events=events, interval_us=args.interval_us, place=place,
-                        seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch))
+                        seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch,
+                        fr_offset=fr_offset))
                     seed += 1
 
         log.h("Summary")
