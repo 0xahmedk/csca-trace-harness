@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Standard-tools collection: AES victim + Mastik Prime+Probe + external perfcollect.
+
+    orchestrator/collect_standard.py --runs 10 --duration 60
+    orchestrator/collect_standard.py --runs 1 --duration 10 --conditions NL --types VNA,VA
+
+Reproduces the base paper's protocol (Ghabbara & Trifa, ICIW 2025) with standard
+components instead of the bespoke self-sampling path:
+
+  victim    workloads/victim/aes_victim   — MiBench Rijndael (T-table AES), looped
+  attacker  workloads/attack/pp_attacker  — Mastik L1 Prime+Probe (VA sessions only)
+  monitor   collector/perfcollect         — external, on the victim PID, 50 us
+  FL load   MiBench rijndael looped on the other cores (the paper's "benign apps")
+
+The matrix is {VNA, VA} x {NL, FL}, `--runs` sessions each, mirroring the paper's
+"50 times under No Load and Full Load". VNA = victim alone (benign); VA = victim
+with the attacker co-located. NL = nothing else; FL = benign load on other cores.
+
+Output directories match orchestrator/collect.py exactly, so process/window.py and
+the rest of the pipeline read them unchanged. Unlike the self-sampling path there
+is no attacker hit rate to gate on: Prime+Probe does not recover a value here, it
+generates a real contention footprint, whose effect is confirmed from the recorded
+counters at the inspection step, not from a success metric.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from csca_common import REPO_ROOT, Logger  # noqa: E402
+from collect import pick_placement, physical_cores, cpus_in_group, sha256_file, \
+    resolved_events, DEFAULT_EVENTS  # noqa: E402
+
+VICTIM = REPO_ROOT / "workloads" / "victim" / "aes_victim"
+ATTACKER = REPO_ROOT / "workloads" / "attack" / "pp_attacker"
+PERF = REPO_ROOT / "collector" / "perfcollect"
+RIJNDAEL = REPO_ROOT / "third_party" / "mibench" / "security" / "rijndael" / "rijndael"
+RAW = REPO_ROOT / "data" / "raw"
+LOAD_KEY = "2b7e151628aed2a6abf7158809cf4f3c"  # AES-128 key for the FL load, any value
+
+
+def placement(host: dict) -> dict:
+    """victim, attacker (co-located, same LLC group), a collector core off the
+    victim, and the remaining physical cores for the Full-Load benign apps."""
+    victim_cpu, attacker_cpu = pick_placement(host)
+    group = cpus_in_group(host["caches"]["llc_groups"][0])
+    phys = physical_cores(group)
+    collector_cpu = next((c for c in phys if c not in (victim_cpu, attacker_cpu)), victim_cpu)
+    load_cpus = [c for c in phys if c not in (victim_cpu, attacker_cpu, collector_cpu)]
+    return {"victim": victim_cpu, "attacker": attacker_cpu,
+            "collector": collector_cpu, "load": load_cpus}
+
+
+def start_fl_load(load_cpus: list[int], tmp: Path) -> list[subprocess.Popen]:
+    """Launch MiBench rijndael in a loop on each load core — the FL benign apps.
+
+    Each runs in its own process group so the whole loop (bash + its rijndael
+    child) can be torn down together at the end of the session.
+    """
+    infile = tmp / "load_in.bin"
+    if not infile.exists():
+        infile.write_bytes(os.urandom(1 << 20))  # 1 MiB to encrypt repeatedly
+    procs = []
+    for i, c in enumerate(load_cpus):
+        outp = tmp / f"load_out_{i}.bin"
+        loop = (f'while :; do "{RIJNDAEL}" "{infile}" "{outp}" e {LOAD_KEY} '
+                f'>/dev/null 2>&1 || break; done')
+        p = subprocess.Popen(["taskset", "-c", str(c), "bash", "-c", loop],
+                             start_new_session=True)
+        procs.append(p)
+    return procs
+
+
+def stop_procs(procs: list[subprocess.Popen]) -> None:
+    for p in procs:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for p in procs:
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def run_session(log: Logger, *, condition: str, stype: str, duration: float,
+                events: str, interval_us: int, place: dict, seed: int,
+                sleep_us: int, batch: int) -> dict:
+    is_attack = (stype == "VA")
+    label_type = "attack" if is_attack else "benign"
+    stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+    sid = f"{stamp}_{condition}_{stype}_s{seed}"
+    outdir = RAW / sid
+    outdir.mkdir(parents=True, exist_ok=True)
+    trace = outdir / "counters.bin"
+    tmp = outdir / "_tmp"
+    tmp.mkdir(exist_ok=True)
+
+    # The victim outlives the collector, which outlives the attacker, so the whole
+    # attack episode sits inside the recorded trace with margin on both ends.
+    victim_dur = duration + 3.0
+    attacker_dur = max(1.0, duration - 3.0)
+
+    vcmd = ["taskset", "-c", str(place["victim"]), str(VICTIM),
+            "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
+    pcmd = ["taskset", "-c", str(place["collector"]), str(PERF),
+            "--pid", "", "--events", events, "--interval-us", str(interval_us),
+            "--duration", str(duration), "--out", str(trace)]
+    acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER),
+            "--duration", str(attacker_dur)]
+
+    log.h(f"Session {sid}")
+    log.kv("condition", f"{condition}  ({'benign apps on other cores' if condition=='FL' else 'idle'})")
+    log.kv("type", f"{stype}  -> label '{label_type}'")
+    log.kv("placement", f"victim cpu {place['victim']}, attacker cpu "
+           f"{place['attacker'] if is_attack else '-'}, collector cpu {place['collector']}, "
+           f"load cpus {place['load'] if condition=='FL' else '-'}")
+
+    vstart = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    vproc = subprocess.Popen(vcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(0.5)  # let the victim set its key and enter the encryption loop
+
+    load_procs = start_fl_load(place["load"], tmp) if condition == "FL" else []
+
+    pcmd[pcmd.index("--pid") + 1] = str(vproc.pid)
+    pproc = subprocess.Popen(pcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    episode_start_ns = episode_end_ns = None
+    aout = ""
+    if is_attack:
+        episode_start_ns = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9)
+        aproc = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        aout, _ = aproc.communicate(timeout=duration + 60)
+        episode_end_ns = int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1e9)
+
+    pout, _ = pproc.communicate(timeout=duration + 60)
+    stop_procs(load_procs)
+    try:
+        vproc.send_signal(signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    vout, _ = vproc.communicate(timeout=30)
+    vend = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    header_path = trace.with_suffix(".bin.json")
+    ok = trace.exists() and header_path.exists()
+    header = json.loads(header_path.read_text()) if header_path.exists() else {}
+
+    if is_attack and header and episode_end_ns is not None:
+        episode_end_ns = min(episode_end_ns, header.get("t_end_ns", episode_end_ns))
+        t0, t1 = header.get("t_start_ns", 0), header.get("t_end_ns", 0)
+        if not (t0 <= episode_start_ns <= t1):
+            episode_start_ns = max(episode_start_ns, t0)
+        if not (t0 <= episode_start_ns <= t1 and t0 <= episode_end_ns <= t1):
+            log.result("FAIL", "attack episode falls outside the trace; clock mismatch")
+            ok = False
+
+    sidecar = {
+        "schema_version": 1,
+        "session_id": sid,
+        "session_type": label_type,          # 'benign'/'attack' — what window.py reads
+        "load_condition": condition,          # NL / FL
+        "attack_type": "prime_probe" if is_attack else None,
+        "collection": "external_perfcollect_on_victim_pid",
+        "seed": seed,
+        "duration_s": duration,
+        "victim_cpu": place["victim"],
+        "attacker_cpu": place["attacker"] if is_attack else None,
+        "collector_cpu": place["collector"],
+        "load_cpus": place["load"] if condition == "FL" else [],
+        "events": header.get("events"),
+        "interval_us": header.get("interval_us"),
+        "samples": header.get("samples"),
+        "warmup_until_ns": None,              # applied at the windowing step
+        "t_start_ns": header.get("t_start_ns"),
+        "victim_started_utc": vstart,
+        "victim_ended_utc": vend,
+        "episodes": ([{"index": 0, "start_ns": episode_start_ns, "end_ns": episode_end_ns,
+                       "attack": "prime_probe", "hit_rate_pct": None}]
+                     if is_attack else []),
+        "attack_hit_rate_pct": None,          # P+P has no hit rate; effect seen in counters
+        "status": "complete" if ok else "failed",
+    }
+    (outdir / "session.json").write_text(json.dumps(sidecar, indent=2))
+    (outdir / "commands.txt").write_text(
+        "victim   : " + " ".join(vcmd) + "\n" +
+        "collector: " + " ".join(pcmd) + "\n" +
+        (("attacker : " + " ".join(acmd) + "\n") if is_attack else "") +
+        (f"fl_load  : rijndael loop on cpus {place['load']}\n" if condition == "FL" else "") +
+        "\n--- victim stdout ---\n" + (vout or "") +
+        "\n--- collector stdout ---\n" + (pout or "") +
+        (("\n--- attacker stdout ---\n" + aout) if aout else ""))
+
+    # checksums, then drop the session's scratch dir
+    for f in sorted(tmp.glob("*")):
+        f.unlink()
+    tmp.rmdir()
+    digests = [f"{sha256_file(p)}  {p.name}" for p in sorted(outdir.iterdir())
+               if p.is_file() and p.name != "sha256sums.txt"]
+    (outdir / "sha256sums.txt").write_text("\n".join(digests) + "\n")
+
+    log.kv("samples", header.get("samples"))
+    log.kv("status", sidecar["status"])
+    log.result("PASS" if ok else "FAIL", f"{sid} -> {outdir}")
+    return {"session_id": sid, "status": sidecar["status"],
+            "bytes": trace.stat().st_size if trace.exists() else 0,
+            "samples": header.get("samples")}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", type=int, default=10, help="sessions per (condition,type) cell")
+    ap.add_argument("--duration", type=float, default=60.0)
+    ap.add_argument("--interval-us", type=int, default=50)
+    ap.add_argument("--conditions", default="NL,FL", help="comma list of NL,FL")
+    ap.add_argument("--types", default="VNA,VA", help="comma list of VNA,VA")
+    ap.add_argument("--events", default=None, help="default: host's resolved v1 set")
+    ap.add_argument("--seed", type=int, default=20000)
+    ap.add_argument("--victim-sleep-us", type=int, default=0, help="victim throttle (0=busy)")
+    ap.add_argument("--victim-batch", type=int, default=4096)
+    args = ap.parse_args()
+
+    log = Logger("collect_standard", "phase3")
+    rc = 0
+    try:
+        for b in (VICTIM, ATTACKER, PERF, RIJNDAEL):
+            if not b.exists():
+                log.result("FAIL", f"missing {b}; build it (make, make -C workloads standard)")
+                return 1
+
+        profs = [p for p in sorted((REPO_ROOT / "profiles").glob("*.yaml"))
+                 if not p.name.endswith(".resolved.yaml")]
+        if not profs:
+            log.result("FAIL", "no host profile; run orchestrator/probe.py")
+            return 1
+        host = yaml.safe_load(profs[-1].read_text())
+        place = placement(host)
+
+        events = args.events or resolved_events(profs[-1]) or DEFAULT_EVENTS
+        conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
+        types = [t.strip() for t in args.types.split(",") if t.strip()]
+
+        log.h("Plan")
+        log.kv("host profile", profs[-1].name)
+        log.kv("events", events)
+        log.kv("placement", place)
+        log.kv("matrix", f"{conditions} x {types} x {args.runs} runs "
+               f"= {len(conditions)*len(types)*args.runs} sessions")
+        log.kv("victim intensity", f"sleep_us={args.victim_sleep_us} batch={args.victim_batch}")
+
+        results, seed = [], args.seed
+        for cond in conditions:
+            for stype in types:
+                for i in range(args.runs):
+                    results.append(run_session(
+                        log, condition=cond, stype=stype, duration=args.duration,
+                        events=events, interval_us=args.interval_us, place=place,
+                        seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch))
+                    seed += 1
+
+        log.h("Summary")
+        for r in results:
+            log.kv(r["session_id"], f"{r['status']}  {r.get('samples')} samples")
+        total = sum(r["bytes"] for r in results)
+        log.kv("total trace bytes", f"{total/1e6:.1f} MB")
+        if any(r["status"] != "complete" for r in results):
+            rc = 1
+    finally:
+        log.footer(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
