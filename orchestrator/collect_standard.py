@@ -118,9 +118,13 @@ def run_session(log: Logger, *, condition: str, stype: str, duration: float,
 
     vcmd = ["taskset", "-c", str(place["victim"]), str(VICTIM),
             "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
+    # --exclude-kernel: count the victim's user-space only. Including kernel would
+    # fold in interrupt and scheduler activity (and the collector's own IPIs),
+    # exactly the artifact Cook et al. "Bigger Fish" warn a model can learn instead
+    # of the cache behaviour. Recorded in the header as exclude_kernel=1.
     pcmd = ["taskset", "-c", str(place["collector"]), str(PERF),
             "--pid", "", "--events", events, "--interval-us", str(interval_us),
-            "--duration", str(duration), "--out", str(trace)]
+            "--exclude-kernel", "--duration", str(duration), "--out", str(trace)]
     acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER),
             "--duration", str(attacker_dur)]
 
