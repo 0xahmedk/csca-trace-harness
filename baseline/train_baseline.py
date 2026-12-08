@@ -132,6 +132,73 @@ def report_block(title, model, X, y):
     return m
 
 
+def session_folds(seen: dict, k: int, seed: int) -> list[set]:
+    """Assign whole sessions to k folds, stratified by session type (each type
+    shuffled and dealt round-robin), so every fold holds both classes."""
+    rng = np.random.default_rng(seed)
+    folds = [set() for _ in range(k)]
+    by_type: dict[str, list[str]] = {}
+    for sid, st in seen.items():
+        by_type.setdefault(st, []).append(sid)
+    for ids in by_type.values():
+        ids = list(ids)
+        rng.shuffle(ids)
+        for i, sid in enumerate(ids):
+            folds[i % k].add(sid)
+    return folds
+
+
+def cross_validate(X, y, sids, seen, k, seed) -> int:
+    """Session-level k-fold: train on k-1 folds, test on the held-out fold, so
+    every session is tested exactly once. Reports each fold, the mean +- std
+    across folds, and the pooled confusion matrix over all held-out windows."""
+    per_type = {}
+    for st in seen.values():
+        per_type[st] = per_type.get(st, 0) + 1
+    if min(per_type.values()) < k:
+        print(f"\nNeed >= {k} sessions per class for {k}-fold CV; have {per_type}")
+        return 1
+    folds = session_folds(seen, k, seed)
+    print(f"\nsession-level {k}-fold cross-validation (seed {seed}); "
+          f"each session is tested exactly once")
+
+    fold_metrics: dict[str, list[dict]] = {}
+    pooled: dict[str, dict] = {}
+    for f, test in enumerate(folds):
+        mte = np.isin(sids, list(test))
+        mtr = ~mte
+        print(f"\nfold {f+1}/{k}: test {len(test)} sessions, {int(mte.sum()):,} windows "
+              f"(benign {int((y[mte]==0).sum()):,}, attack {int((y[mte]==1).sum()):,})")
+        models = fit_models(X[mtr], y[mtr], seed)
+        for name, mdl in models.items():
+            m = report_block(name, mdl, X[mte], y[mte])
+            fold_metrics.setdefault(name, []).append(m)
+            p = pooled.setdefault(name, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})
+            for c in p:
+                p[c] += m[c]
+
+    print("\n" + "=" * 78)
+    print(f"CROSS-VALIDATED RESULT ({k} folds)  vs  {PAPER['name']}: "
+          f"acc {PAPER['accuracy']*100:.1f}%  FAR {PAPER['far']*100:.1f}%")
+    print("=" * 78)
+    for name, ms in fold_metrics.items():
+        def ms_(key):
+            v = np.array([m[key] for m in ms]) * 100
+            return f"{v.mean():5.1f} +- {v.std():4.1f}%  (range {v.min():.1f}-{v.max():.1f})"
+        p = pooled[name]
+        acc = (p["tp"] + p["tn"]) / sum(p.values())
+        far = p["fp"] / max(1, p["fp"] + p["tn"])
+        det = p["tp"] / max(1, p["tp"] + p["fn"])
+        print(f"\n{name}:")
+        print(f"  accuracy  per-fold {ms_('accuracy')}")
+        print(f"  FAR       per-fold {ms_('far')}")
+        print(f"  detection per-fold {ms_('detection_rate')}")
+        print(f"  pooled    acc={acc*100:5.1f}%  FAR={far*100:5.2f}%  det={det*100:5.1f}%  "
+              f"[tp{p['tp']} fp{p['fp']} tn{p['tn']} fn{p['fn']}]")
+    print("\nnote: FAR is the false-positive rate on benign windows (PROTOCOL §7).")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--features", help="features.npz from process/features.py")
@@ -140,6 +207,9 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=12345)
     ap.add_argument("--strict", action="store_true",
                     help="refuse to run at all without enough sessions to split")
+    ap.add_argument("--folds", type=int, default=0,
+                    help="session-level k-fold CV (every session tested once); "
+                         "0 = single 70/15/15 split")
     args = ap.parse_args()
 
     data = load_features(args)
@@ -175,6 +245,9 @@ def main() -> int:
         for name, mdl in models.items():
             report_block(name + " (test)", mdl, Xte, yte)
         return 0
+
+    if args.folds:
+        return cross_validate(X, y, sids, seen, args.folds, args.seed)
 
     train, val, test = split_sessions(seen, args.seed)
     def mask(ss): return np.isin(sids, list(ss))
