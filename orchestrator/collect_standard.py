@@ -117,16 +117,32 @@ def placement(host: dict, attack: str) -> dict:
             "collector": collector_cpu, "load": load_cpus}
 
 
-def start_fl_load(load_cpus: list[int], tmp: Path) -> list[subprocess.Popen]:
-    """Launch MiBench rijndael in a loop on each load core — the FL benign apps.
+def start_fl_load(load_cpus: list[int], tmp: Path, mode: str, duration: float) -> list[subprocess.Popen]:
+    """Launch the Full-Load benign apps on the other cores, each in its own process
+    group for clean teardown.
 
-    Each runs in its own process group so the whole loop (bash + its rijndael
-    child) can be torn down together at the end of the session.
+    mode 'rijndael': loop MiBench's tiny AES — a light, L1-resident benign app. It
+    barely touches the shared L3, so it does not perturb the (also tiny) victim; a
+    faithful "benign application" but a weak noise source.
+
+    mode 'cache': stress-ng streaming a working set far larger than the 24 MiB L3,
+    thrashing the shared, inclusive last-level cache. This evicts even the tiny
+    victim's table lines from L3, raising the victim's benign cache/LLC misses — the
+    overlap with the attack that a realistic busy system produces and that drives
+    the base paper's false-alarm rate.
     """
+    procs = []
+    if mode == "cache":
+        for c in load_cpus:
+            cmd = ["taskset", "-c", str(c), "stress-ng", "--vm", "1",
+                   "--vm-bytes", "48M", "--vm-method", "all",
+                   "--timeout", f"{int(duration) + 5}s"]
+            procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, start_new_session=True))
+        return procs
     infile = tmp / "load_in.bin"
     if not infile.exists():
         infile.write_bytes(os.urandom(1 << 20))  # 1 MiB to encrypt repeatedly
-    procs = []
     for i, c in enumerate(load_cpus):
         outp = tmp / f"load_out_{i}.bin"
         loop = (f'while :; do "{RIJNDAEL}" "{infile}" "{outp}" e {LOAD_KEY} '
@@ -155,7 +171,7 @@ def stop_procs(procs: list[subprocess.Popen]) -> None:
 
 def run_session(log: Logger, *, attack: str, condition: str, stype: str, duration: float,
                 events: str, interval_us: int, place: dict, seed: int,
-                sleep_us: int, batch: int, fr_offset: int) -> dict:
+                sleep_us: int, batch: int, fr_offset: int, fl_mode: str) -> dict:
     is_attack = (stype == "VA")
     label_type = "attack" if is_attack else "benign"
     stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
@@ -201,7 +217,7 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     vproc = subprocess.Popen(vcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(0.5)  # let the victim set its key and enter the encryption loop
 
-    load_procs = start_fl_load(place["load"], tmp) if condition == "FL" else []
+    load_procs = start_fl_load(place["load"], tmp, fl_mode, duration) if condition == "FL" else []
 
     pcmd[pcmd.index("--pid") + 1] = str(vproc.pid)
     pproc = subprocess.Popen(pcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -241,6 +257,7 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
         "session_id": sid,
         "session_type": label_type,          # 'benign'/'attack' — what window.py reads
         "load_condition": condition,          # NL / FL
+        "fl_load": (fl_mode if condition == "FL" else None),
         "attack_type": attack if is_attack else None,
         "collection": "external_perfcollect_on_victim_pid",
         "seed": seed,
@@ -302,6 +319,8 @@ def main() -> int:
     ap.add_argument("--attack", default="prime_probe",
                     choices=["prime_probe", "flush_reload"],
                     help="attack for the VA sessions")
+    ap.add_argument("--fl-load", default="rijndael", choices=["rijndael", "cache"],
+                    help="Full-Load benign apps: light MiBench AES, or cache-heavy stress-ng")
     args = ap.parse_args()
 
     log = Logger("collect_standard", "phase3")
@@ -351,7 +370,7 @@ def main() -> int:
                         log, attack=args.attack, condition=cond, stype=stype, duration=args.duration,
                         events=events, interval_us=args.interval_us, place=place,
                         seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch,
-                        fr_offset=fr_offset))
+                        fr_offset=fr_offset, fl_mode=args.fl_load))
                     seed += 1
 
         log.h("Summary")
