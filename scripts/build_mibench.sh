@@ -41,7 +41,10 @@ step gsm       telecomm/gsm       make CC="$CCL"
 step adpcm     telecomm/adpcm/src make CFLAGS="$CFLAGS"
 # autoconf-era consumer benchmarks
 step jpeg      consumer/jpeg/jpeg-6a   bash -c "./configure >/dev/null && make CFLAGS=\"$CFLAGS\""
-step lame      consumer/lame/lame3.70  make CFLAGS="$CFLAGS"
+# lame 3.70 trips glibc's _FORTIFY_SOURCE buffer check (on by default in Ubuntu's
+# gcc) and aborts; build it without fortification, as MiBench originally ran it.
+# `make clean` forces a rebuild of objects compiled with the old flags.
+step lame      consumer/lame/lame3.70  bash -c "make clean >/dev/null; make CC=\"$CCL -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0\""
 step mad       consumer/mad/mad-0.14.2b bash -c "./configure --disable-shared >/dev/null && make CFLAGS=\"$CFLAGS\""
 # tiff: configure output is shown (not discarded) so its failure reason is visible.
 # Optional — jpeg/lame/mad already cover the cache-heavy media workloads.

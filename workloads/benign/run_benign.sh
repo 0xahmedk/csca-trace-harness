@@ -41,8 +41,11 @@ CANDIDATES=(
   "consumer/jpeg:jpeg-6a/cjpeg"
   "consumer/lame:lame3.70/lame"
   "consumer/mad:mad-0.14.2b/madplay"
-  "consumer/typeset:lout-3.24/lout"
+  # consumer/typeset (lout) dropped: MiBench's large.lout fails on its own
+  # include macros (`@TOI unknown`); it is text layout, not a cache-heavy workload.
 )
+# Benchmarks that exit non-zero on success (blowfish's bf.c ends with exit(1)).
+EXIT1_OK=" security/blowfish "
 RUN=()
 for c in "${CANDIDATES[@]}"; do
   dir="${c%%:*}"; bin="${c##*:}"
@@ -53,12 +56,28 @@ if [[ ${#RUN[@]} -eq 0 ]]; then
   exit 1
 fi
 
+# The orchestrator passes a float (e.g. 23.0); bash arithmetic is integer-only,
+# so round up to whole seconds (the collector, not this loop, sets the window).
+DURATION=$(awk -v d="$DURATION" 'BEGIN { n = int(d); if (n < d) n++; print n }')
+
 end=$(( $(date +%s) + DURATION ))
-i=0; passes=0
+i=0; passes=0; fails=0; failed=()
 echo "run_benign: cycling ${#RUN[@]} benchmarks for ${DURATION}s: ${RUN[*]}"
 while [[ $(date +%s) -lt $end ]]; do
   dir="${RUN[$(( i % ${#RUN[@]} ))]}"
-  ( cd "$MB/$dir" && bash runme_large.sh ) >/dev/null 2>&1 || true
+  # Several runme_large.sh scripts call their binary by bare name (`sha ...`, not
+  # `./sha ...`), as MiBench expected the benchmark dir on PATH; provide that.
+  err=$( cd "$MB/$dir" && PATH="$MB/$dir:$PATH" bash runme_large.sh 2>&1 >/dev/null ); rc=$?
+  [[ $rc -eq 1 && "$EXIT1_OK" == *" $dir "* ]] && rc=0
+  if [[ $rc -ne 0 ]]; then
+    fails=$((fails+1))
+    if [[ " ${failed[*]} " != *" $dir "* ]]; then
+      failed+=("$dir")
+      echo "run_benign: $dir failed: $(printf '%s' "$err" | tail -3 | tr '\n' ' ')"
+    fi
+  fi
   i=$((i+1)); [[ $(( i % ${#RUN[@]} )) -eq 0 ]] && passes=$((passes+1))
 done
-echo "run_benign: $i benchmark runs ($passes full passes) over ${DURATION}s"
+echo "run_benign: $i benchmark runs ($passes full passes) over ${DURATION}s, $fails failed"
+[[ ${#failed[@]} -gt 0 ]] && echo "run_benign: failing benchmarks: ${failed[*]}"
+exit 0
