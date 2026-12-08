@@ -173,7 +173,7 @@ def stop_procs(procs: list[subprocess.Popen]) -> None:
 def run_session(log: Logger, *, attack: str, condition: str, stype: str, duration: float,
                 events: str, interval_us: int, place: dict, seed: int,
                 sleep_us: int, batch: int, fr_offset: int, fl_mode: str,
-                benign_workload: str, monitor: str) -> dict:
+                benign_workload: str, monitor: str, co_tenant: str = "none") -> dict:
     is_attack = (stype == "VA")
     label_type = "attack" if is_attack else "benign"
     stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
@@ -200,6 +200,12 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
         victim_bin = VICTIM_PP if attack == "prime_probe" else VICTIM_FR
         vcmd = ["taskset", "-c", str(place["victim"]), str(victim_bin),
                 "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
+    # Co-tenant: the MiBench cycler shares the victim core with the AES victim in
+    # BOTH classes, so the attack is the only thing that differs between benign and
+    # attack sessions. Without it, benign=MiBench vs attack=AES-loop confounds the
+    # label with the program running, and a classifier can learn the program.
+    ccmd = (["taskset", "-c", str(place["victim"]), "bash", str(RUN_BENIGN),
+             "--duration", str(victim_dur)] if co_tenant == "mibench" else None)
     # --exclude-kernel: count user-space only, keeping out interrupt/scheduler
     # activity (the Cook "Bigger Fish" artifact). Monitoring is by --pid (the
     # victim process, cleanest) or --cpu (the victim core, which is required for
@@ -232,6 +238,8 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     # torn down as a unit; the single-binary victims tear down the same way.
     vproc = subprocess.Popen(vcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True)
+    cproc = (subprocess.Popen(ccmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, start_new_session=True) if ccmd else None)
     time.sleep(0.5)  # let the victim enter its loop before monitoring starts
 
     load_procs = start_fl_load(place["load"], tmp, fl_mode, duration) if condition == "FL" else []
@@ -255,6 +263,13 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     except (ProcessLookupError, PermissionError):
         pass
     vout, _ = vproc.communicate(timeout=30)
+    cout = ""
+    if cproc:
+        try:
+            os.killpg(os.getpgid(cproc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        cout, _ = cproc.communicate(timeout=30)
     vend = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     header_path = trace.with_suffix(".bin.json")
@@ -278,6 +293,7 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
         "fl_load": (fl_mode if condition == "FL" else None),
         "benign_workload": (benign_workload if not is_attack else None),
         "monitor": monitor,                   # pid / core
+        "co_tenant": co_tenant,               # none / mibench (shares the victim core)
         "attack_type": attack if is_attack else None,
         "collection": "external_perfcollect_on_victim_pid",
         "seed": seed,
@@ -302,10 +318,12 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     (outdir / "session.json").write_text(json.dumps(sidecar, indent=2))
     (outdir / "commands.txt").write_text(
         "victim   : " + " ".join(vcmd) + "\n" +
+        (("co-tenant: " + " ".join(ccmd) + "\n") if ccmd else "") +
         "collector: " + " ".join(pcmd) + "\n" +
         (("attacker : " + " ".join(acmd) + "\n") if is_attack else "") +
         (f"fl_load  : rijndael loop on cpus {place['load']}\n" if condition == "FL" else "") +
         "\n--- victim stdout ---\n" + (vout or "") +
+        (("\n--- co-tenant stdout ---\n" + cout) if ccmd else "") +
         "\n--- collector stdout ---\n" + (pout or "") +
         (("\n--- attacker stdout ---\n" + aout) if aout else ""))
 
@@ -345,9 +363,16 @@ def main() -> int:
                     help="VNA victim: the AES loop, or the diverse MiBench cycler (RO2)")
     ap.add_argument("--monitor", default="pid", choices=["pid", "core"],
                     help="perfcollect scope: victim pid (clean) or victim core (realistic)")
+    ap.add_argument("--co-tenant", default="none", choices=["none", "mibench"],
+                    help="run the MiBench cycler on the victim core alongside the AES "
+                         "victim in BOTH classes (attack is then the only difference)")
     args = ap.parse_args()
-    # The mibench benign cycler has no stable pid, so it must be monitored per-core.
-    if args.benign_workload == "mibench" and args.monitor != "core":
+    if args.co_tenant == "mibench" and args.benign_workload == "mibench":
+        ap.error("--co-tenant mibench already puts MiBench in every session; "
+                 "keep --benign-workload aes so the victim is the same in both classes")
+    # The cycler has no stable pid, so per-core monitoring is required with it.
+    if (args.benign_workload == "mibench" or args.co_tenant == "mibench") \
+            and args.monitor != "core":
         args.monitor = "core"
 
     log = Logger("collect_standard", "phase3")
@@ -359,7 +384,7 @@ def main() -> int:
         fr_offset = 0
         if args.attack == "flush_reload":
             need.append(LIBAES_FR)
-        if args.benign_workload == "mibench":
+        if args.benign_workload == "mibench" or args.co_tenant == "mibench":
             need.append(RUN_BENIGN)
         for b in need:
             if not b.exists():
@@ -392,6 +417,9 @@ def main() -> int:
         log.kv("victim intensity", f"sleep_us={args.victim_sleep_us} batch={args.victim_batch}")
         log.kv("benign workload", args.benign_workload)
         log.kv("monitor scope", args.monitor)
+        log.kv("co-tenant", args.co_tenant
+               + ("  (MiBench shares the victim core in every session)"
+                  if args.co_tenant == "mibench" else ""))
 
         results, seed = [], args.seed
         for cond in conditions:
@@ -402,7 +430,8 @@ def main() -> int:
                         events=events, interval_us=args.interval_us, place=place,
                         seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch,
                         fr_offset=fr_offset, fl_mode=args.fl_load,
-                        benign_workload=args.benign_workload, monitor=args.monitor))
+                        benign_workload=args.benign_workload, monitor=args.monitor,
+                        co_tenant=args.co_tenant))
                     seed += 1
 
         log.h("Summary")

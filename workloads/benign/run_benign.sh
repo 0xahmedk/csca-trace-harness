@@ -62,6 +62,12 @@ DURATION=$(awk -v d="$DURATION" 'BEGIN { n = int(d); if (n < d) n++; print n }')
 
 end=$(( $(date +%s) + DURATION ))
 i=0; passes=0; fails=0; failed=()
+summary() {
+  echo "run_benign: $i benchmark runs ($passes full passes), $fails failed"
+  [[ ${#failed[@]} -gt 0 ]] && echo "run_benign: failing benchmarks: ${failed[*]}"
+}
+# The orchestrator stops the cycler with SIGTERM at session end; report first.
+trap 'summary; exit 0' TERM INT
 echo "run_benign: cycling ${#RUN[@]} benchmarks for ${DURATION}s: ${RUN[*]}"
 while [[ $(date +%s) -lt $end ]]; do
   dir="${RUN[$(( i % ${#RUN[@]} ))]}"
@@ -78,6 +84,5 @@ while [[ $(date +%s) -lt $end ]]; do
   fi
   i=$((i+1)); [[ $(( i % ${#RUN[@]} )) -eq 0 ]] && passes=$((passes+1))
 done
-echo "run_benign: $i benchmark runs ($passes full passes) over ${DURATION}s, $fails failed"
-[[ ${#failed[@]} -gt 0 ]] && echo "run_benign: failing benchmarks: ${failed[*]}"
+summary
 exit 0
