@@ -47,6 +47,7 @@ VICTIM_FR = REPO_ROOT / "workloads" / "victim" / "fr_victim"      # F+R: shared-
 ATTACKER_PP = REPO_ROOT / "workloads" / "attack" / "pp_attacker"
 ATTACKER_FR = REPO_ROOT / "workloads" / "attack" / "fr_mastik"
 LIBAES_FR = REPO_ROOT / "workloads" / "victim" / "libaes_fr.so"   # F+R shared target
+RUN_BENIGN = REPO_ROOT / "workloads" / "benign" / "run_benign.sh"  # diverse MiBench benign
 PERF = REPO_ROOT / "collector" / "perfcollect"
 RIJNDAEL = REPO_ROOT / "third_party" / "mibench" / "security" / "rijndael" / "rijndael"
 RAW = REPO_ROOT / "data" / "raw"
@@ -171,7 +172,8 @@ def stop_procs(procs: list[subprocess.Popen]) -> None:
 
 def run_session(log: Logger, *, attack: str, condition: str, stype: str, duration: float,
                 events: str, interval_us: int, place: dict, seed: int,
-                sleep_us: int, batch: int, fr_offset: int, fl_mode: str) -> dict:
+                sleep_us: int, batch: int, fr_offset: int, fl_mode: str,
+                benign_workload: str, monitor: str) -> dict:
     is_attack = (stype == "VA")
     label_type = "attack" if is_attack else "benign"
     stamp = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
@@ -188,16 +190,28 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     victim_dur = duration + 3.0
     attacker_dur = max(1.0, duration - 3.0)
 
-    victim_bin = VICTIM_PP if attack == "prime_probe" else VICTIM_FR
-    vcmd = ["taskset", "-c", str(place["victim"]), str(victim_bin),
-            "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
-    # --exclude-kernel: count the victim's user-space only. Including kernel would
-    # fold in interrupt and scheduler activity (and the collector's own IPIs),
-    # exactly the artifact Cook et al. "Bigger Fish" warn a model can learn instead
-    # of the cache behaviour. Recorded in the header as exclude_kernel=1.
+    # Victim command. VNA with the mibench benign class runs the diverse workload
+    # cycler; everything else (all VA, and the aes benign class) runs the AES
+    # victim the attack targets.
+    if (not is_attack) and benign_workload == "mibench":
+        vcmd = ["taskset", "-c", str(place["victim"]), "bash", str(RUN_BENIGN),
+                "--duration", str(victim_dur)]
+    else:
+        victim_bin = VICTIM_PP if attack == "prime_probe" else VICTIM_FR
+        vcmd = ["taskset", "-c", str(place["victim"]), str(victim_bin),
+                "--duration", str(victim_dur), "--sleep-us", str(sleep_us), "--batch", str(batch)]
+    # --exclude-kernel: count user-space only, keeping out interrupt/scheduler
+    # activity (the Cook "Bigger Fish" artifact). Monitoring is by --pid (the
+    # victim process, cleanest) or --cpu (the victim core, which is required for
+    # the mibench benign class since its short-lived programs have no stable pid,
+    # and is the more realistic deployment scope).
     pcmd = ["taskset", "-c", str(place["collector"]), str(PERF),
-            "--pid", "", "--events", events, "--interval-us", str(interval_us),
+            "--events", events, "--interval-us", str(interval_us),
             "--exclude-kernel", "--duration", str(duration), "--out", str(trace)]
+    if monitor == "core":
+        pcmd[6:6] = ["--cpu", str(place["victim"])]
+    else:
+        pcmd[6:6] = ["--pid", ""]  # filled with the victim pid once it starts
     if attack == "prime_probe":
         acmd = ["taskset", "-c", str(place["attacker"]), str(ATTACKER_PP),
                 "--level", "1", "--duration", str(attacker_dur)]
@@ -214,12 +228,16 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
            f"load cpus {place['load'] if condition=='FL' else '-'}")
 
     vstart = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    vproc = subprocess.Popen(vcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(0.5)  # let the victim set its key and enter the encryption loop
+    # Own process group so the benign cycler (bash + its benchmark child) can be
+    # torn down as a unit; the single-binary victims tear down the same way.
+    vproc = subprocess.Popen(vcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, start_new_session=True)
+    time.sleep(0.5)  # let the victim enter its loop before monitoring starts
 
     load_procs = start_fl_load(place["load"], tmp, fl_mode, duration) if condition == "FL" else []
 
-    pcmd[pcmd.index("--pid") + 1] = str(vproc.pid)
+    if monitor == "pid":
+        pcmd[pcmd.index("--pid") + 1] = str(vproc.pid)
     pproc = subprocess.Popen(pcmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     episode_start_ns = episode_end_ns = None
@@ -233,8 +251,8 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
     pout, _ = pproc.communicate(timeout=duration + 60)
     stop_procs(load_procs)
     try:
-        vproc.send_signal(signal.SIGTERM)
-    except ProcessLookupError:
+        os.killpg(os.getpgid(vproc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
         pass
     vout, _ = vproc.communicate(timeout=30)
     vend = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -258,6 +276,8 @@ def run_session(log: Logger, *, attack: str, condition: str, stype: str, duratio
         "session_type": label_type,          # 'benign'/'attack' — what window.py reads
         "load_condition": condition,          # NL / FL
         "fl_load": (fl_mode if condition == "FL" else None),
+        "benign_workload": (benign_workload if not is_attack else None),
+        "monitor": monitor,                   # pid / core
         "attack_type": attack if is_attack else None,
         "collection": "external_perfcollect_on_victim_pid",
         "seed": seed,
@@ -321,7 +341,14 @@ def main() -> int:
                     help="attack for the VA sessions")
     ap.add_argument("--fl-load", default="rijndael", choices=["rijndael", "cache"],
                     help="Full-Load benign apps: light MiBench AES, or cache-heavy stress-ng")
+    ap.add_argument("--benign-workload", default="aes", choices=["aes", "mibench"],
+                    help="VNA victim: the AES loop, or the diverse MiBench cycler (RO2)")
+    ap.add_argument("--monitor", default="pid", choices=["pid", "core"],
+                    help="perfcollect scope: victim pid (clean) or victim core (realistic)")
     args = ap.parse_args()
+    # The mibench benign cycler has no stable pid, so it must be monitored per-core.
+    if args.benign_workload == "mibench" and args.monitor != "core":
+        args.monitor = "core"
 
     log = Logger("collect_standard", "phase3")
     rc = 0
@@ -332,6 +359,8 @@ def main() -> int:
         fr_offset = 0
         if args.attack == "flush_reload":
             need.append(LIBAES_FR)
+        if args.benign_workload == "mibench":
+            need.append(RUN_BENIGN)
         for b in need:
             if not b.exists():
                 log.result("FAIL", f"missing {b}; build it (make, make -C workloads standard)")
@@ -361,6 +390,8 @@ def main() -> int:
         log.kv("matrix", f"{conditions} x {types} x {args.runs} runs "
                f"= {len(conditions)*len(types)*args.runs} sessions")
         log.kv("victim intensity", f"sleep_us={args.victim_sleep_us} batch={args.victim_batch}")
+        log.kv("benign workload", args.benign_workload)
+        log.kv("monitor scope", args.monitor)
 
         results, seed = [], args.seed
         for cond in conditions:
@@ -370,7 +401,8 @@ def main() -> int:
                         log, attack=args.attack, condition=cond, stype=stype, duration=args.duration,
                         events=events, interval_us=args.interval_us, place=place,
                         seed=seed, sleep_us=args.victim_sleep_us, batch=args.victim_batch,
-                        fr_offset=fr_offset, fl_mode=args.fl_load))
+                        fr_offset=fr_offset, fl_mode=args.fl_load,
+                        benign_workload=args.benign_workload, monitor=args.monitor))
                     seed += 1
 
         log.h("Summary")
