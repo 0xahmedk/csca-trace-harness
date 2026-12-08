@@ -190,6 +190,8 @@ def main() -> int:
                     help="only standard-tools 60 s sessions (the matrix)")
     ap.add_argument("--name-contains", default=None,
                     help="only sessions whose id contains this (e.g. _fr_ or _pp_)")
+    ap.add_argument("--co-tenant", default=None, choices=["none", "mibench"],
+                    help="only sessions with this co_tenant setting (absent = none)")
     ap.add_argument("--out", default=str(OUT), help="output dir for .npz")
     ap.add_argument("--window", type=int, default=50)
     ap.add_argument("--stride", type=int, default=25)
@@ -209,6 +211,13 @@ def main() -> int:
             dirs = [d for d in dirs if is_standard_60s(d)]
     if args.name_contains:
         dirs = [d for d in dirs if args.name_contains in d.name]
+    if args.co_tenant:
+        def co_tenant_of(d: Path) -> str:
+            try:
+                return json.loads((d / "session.json").read_text()).get("co_tenant") or "none"
+            except (OSError, json.JSONDecodeError):
+                return "none"
+        dirs = [d for d in dirs if co_tenant_of(d) == args.co_tenant]
     if not dirs:
         print("no sessions found under data/raw/")
         return 1
