@@ -43,6 +43,26 @@ def main() -> int:
         events = [str(e) for e in d["events"]]
     X = np.concatenate(Xs)
     y = np.concatenate(ys)
+    # Derived rates: misses per 1000 instructions (MPKI) and miss ratio. Raw counts
+    # scale with how busy the core is and which program runs; rates normalise that
+    # away, and show whether an attack makes *any* program miss abnormally often.
+    def col(name):
+        return X[:, events.index(name)] if name in events else None
+    ins = col("instructions")
+    extra = []
+    if ins is not None:
+        for name in ("L1-dcache-load-misses", "LLC-misses", "cache-misses"):
+            c = col(name)
+            if c is not None:
+                extra.append((f"{name.split('-load')[0]}/kinstr",
+                              1000 * c / np.maximum(ins, 1)))
+    cm, cr = col("cache-misses"), col("cache-references")
+    if cm is not None and cr is not None:
+        extra.append(("cache-miss-ratio", cm / np.maximum(cr, 1)))
+    if extra:
+        X = np.column_stack([X] + [v for _, v in extra])
+        events = events + [n for n, _ in extra]
+
     ben, atk = X[y == 0], X[y == 1]
     print(f"{len(files)} sessions: {len(ben)} benign windows, {len(atk)} attack windows\n")
 

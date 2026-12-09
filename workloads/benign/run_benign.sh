@@ -18,11 +18,13 @@ set -uo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MB="$REPO_DIR/third_party/mibench"
 DURATION=60
+INSTANCE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --duration) DURATION="$2"; shift 2 ;;
     --mibench) MB="$2"; shift 2 ;;
+    --instance) INSTANCE="$2"; shift 2 ;;
     -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -54,6 +56,22 @@ done
 if [[ ${#RUN[@]} -eq 0 ]]; then
   echo "run_benign: no MiBench benchmarks built; run scripts/build_mibench.sh" >&2
   exit 1
+fi
+
+# --instance NAME: run from a private copy of the benchmarks, so two cyclers at
+# once (e.g. victim core + its SMT sibling) never overwrite each other's output
+# files. The copy is made once and reused; same layout, so CRC32's
+# ../adpcm/data input still resolves.
+if [[ -n "$INSTANCE" ]]; then
+  INST="$REPO_DIR/third_party/mibench_inst/$INSTANCE"
+  if [[ ! -f "$INST/.ready" ]]; then
+    for dir in "${RUN[@]}"; do
+      mkdir -p "$INST/$(dirname "$dir")"
+      cp -a "$MB/$dir" "$INST/$dir"
+    done
+    touch "$INST/.ready"
+  fi
+  MB="$INST"
 fi
 
 # The orchestrator passes a float (e.g. 23.0); bash arithmetic is integer-only,
