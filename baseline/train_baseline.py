@@ -177,18 +177,49 @@ def cross_validate(X, y, sids, seen, k, seed) -> int:
 
     fold_metrics: dict[str, list[dict]] = {}
     pooled: dict[str, dict] = {}
+    per_session: list[dict] = []
     for f, test in enumerate(folds):
         mte = np.isin(sids, list(test))
         mtr = ~mte
         print(f"\nfold {f+1}/{k}: test {len(test)} sessions, {int(mte.sum()):,} windows "
               f"(benign {int((y[mte]==0).sum()):,}, attack {int((y[mte]==1).sum()):,})")
         models = fit_models(X[mtr], y[mtr], seed)
+        # Per-session errors (RF), to see WHICH held-out sessions cause false
+        # alarms or misses, rather than only the fold average.
+        rf_pred = models["RandomForest"].predict(X[mte])
+        s_te, y_te = sids[mte], y[mte]
+        for sid in sorted(test):
+            ms = s_te == sid
+            yb, pb = y_te[ms], rf_pred[ms]
+            nb, na = int((yb == 0).sum()), int((yb == 1).sum())
+            per_session.append({
+                "sid": sid, "fold": f + 1, "type": seen[sid],
+                "cond": "FL" if "_FL_" in sid else ("NL" if "_NL_" in sid else "?"),
+                "far": ((pb[yb == 0] == 1).sum() / nb) if nb else float("nan"),
+                "miss": ((pb[yb == 1] == 0).sum() / na) if na else float("nan"),
+            })
         for name, mdl in models.items():
             m = report_block(name, mdl, X[mte], y[mte])
             fold_metrics.setdefault(name, []).append(m)
             p = pooled.setdefault(name, {"tp": 0, "tn": 0, "fp": 0, "fn": 0})
             for c in p:
                 p[c] += m[c]
+
+    print("\n" + "-" * 78)
+    print("PER-SESSION ERRORS (Random Forest, each session when held out)")
+    print("  FAR  = false alarms on that session's benign windows")
+    print("  miss = undetected attack windows (attack sessions only)")
+    print("-" * 78)
+    print(f"  {'session':<42} {'fold':>4} {'cond':>4} {'FAR':>7} {'miss':>7}")
+    for r in sorted(per_session, key=lambda r: (r["type"], r["cond"], -np.nan_to_num(r["far"]))):
+        miss = f"{r['miss']*100:6.1f}%" if r["miss"] == r["miss"] else "     - "
+        print(f"  {r['sid']:<42} {r['fold']:>4} {r['cond']:>4} {r['far']*100:6.1f}% {miss}")
+    for cond in ("NL", "FL"):
+        b = [r["far"] for r in per_session if r["cond"] == cond and r["type"] == "benign"]
+        a = [r["miss"] for r in per_session if r["cond"] == cond and r["type"] == "attack"]
+        if b or a:
+            print(f"  {cond}: benign-session FAR mean {np.mean(b)*100:.1f}%  "
+                  f"attack-session miss mean {np.mean(a)*100:.1f}%")
 
     print("\n" + "=" * 78)
     print(f"CROSS-VALIDATED RESULT ({k} folds)  vs  {PAPER['name']}: "
