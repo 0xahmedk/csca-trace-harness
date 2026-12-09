@@ -103,18 +103,31 @@ def metrics(y_true: np.ndarray, y_pred: np.ndarray, y_score: np.ndarray) -> dict
     return out
 
 
+# Compute options, set from the command line in main().
+#   n_jobs       CPU threads for the RF (and XGBoost on CPU); -1 = all cores
+#   device       XGBoost device: "cpu" or "cuda" (sklearn's RF is CPU-only)
+#   train_stride keep every k-th TRAINING window. Windows overlap by half
+#                (window 50, stride 25), so neighbours are near-duplicates and
+#                thinning them loses little; test windows are never thinned.
+OPTS = {"n_jobs": -1, "device": "cpu", "train_stride": 1}
+
+
 def fit_models(Xtr, ytr, seed):
     from sklearn.ensemble import RandomForestClassifier
     from xgboost import XGBClassifier
+    k = OPTS["train_stride"]
+    if k > 1:
+        Xtr, ytr = Xtr[::k], ytr[::k]
     models = {}
-    rf = RandomForestClassifier(n_estimators=300, n_jobs=-1, random_state=seed,
+    rf = RandomForestClassifier(n_estimators=300, n_jobs=OPTS["n_jobs"], random_state=seed,
                                 class_weight="balanced")
     rf.fit(Xtr, ytr)
     models["RandomForest"] = rf
     # scale_pos_weight balances the classes the way class_weight does for the RF.
     spw = max(1.0, (ytr == 0).sum() / max(1, (ytr == 1).sum()))
     xgb = XGBClassifier(n_estimators=400, max_depth=6, learning_rate=0.1,
-                        subsample=0.9, colsample_bytree=0.9, n_jobs=-1,
+                        subsample=0.9, colsample_bytree=0.9, n_jobs=OPTS["n_jobs"],
+                        device=OPTS["device"], tree_method="hist",
                         random_state=seed, eval_metric="logloss",
                         scale_pos_weight=spw)
     xgb.fit(Xtr, ytr)
@@ -210,7 +223,15 @@ def main() -> int:
     ap.add_argument("--folds", type=int, default=0,
                     help="session-level k-fold CV (every session tested once); "
                          "0 = single 70/15/15 split")
+    ap.add_argument("--n-jobs", type=int, default=-1,
+                    help="CPU threads (default all); e.g. 8 to run cooler")
+    ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
+                    help="XGBoost on the NVIDIA GPU with cuda (RF stays on CPU)")
+    ap.add_argument("--train-stride", type=int, default=1,
+                    help="keep every k-th training window (test is never thinned)")
     args = ap.parse_args()
+    OPTS.update(n_jobs=args.n_jobs, device=args.device,
+                train_stride=max(1, args.train_stride))
 
     data = load_features(args)
     X, y = data["X"].astype(np.float32), data["y"].astype(int)
