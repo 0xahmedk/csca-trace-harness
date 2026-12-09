@@ -92,7 +92,7 @@ def is_standard_60s(session_dir: Path) -> bool:
 
 def window_session(session_dir: Path, window: int = 50, stride: int = 25,
                    guard_ms: float = 100.0, warmup_s: float = 2.0,
-                   out_dir: Path = OUT) -> dict | None:
+                   out_dir: Path = OUT, rate: bool = False) -> dict | None:
     trace_path = session_dir / "counters.bin"
     sidecar_path = session_dir / "session.json"
     if not trace_path.exists() or not sidecar_path.exists():
@@ -114,6 +114,18 @@ def window_session(session_dir: Path, window: int = 50, stride: int = 25,
         return None
 
     cols = np.array([tr.column(ev) for ev in tr.events], dtype=np.int64).T  # (n, n_events)
+    if rate:
+        # Each value is a delta since the previous sample, so a late sample holds
+        # proportionally more of every count and looks like a burst. Scale each
+        # sample to counts per NOMINAL interval. dt is floored at half the nominal
+        # so an early sample right after a late one is not blown up.
+        nominal_ns = float(tr.header.get("interval_us", 50)) * 1000.0
+        t = np.asarray(tr.t_ns, dtype=np.int64)
+        dt = np.empty(len(t), dtype=np.float64)
+        dt[0] = nominal_ns
+        dt[1:] = t[1:] - t[:-1]
+        dt = np.maximum(dt, nominal_ns / 2)
+        cols = cols.astype(np.float64) * (nominal_ns / dt)[:, None]
     idx = np.array(starts)[:, None] + np.arange(window)[None, :]
     X = cols[idx].astype(np.float32)          # (n_windows, window, n_events)
     y = np.array(labels, dtype=np.int8)
@@ -125,7 +137,7 @@ def window_session(session_dir: Path, window: int = 50, stride: int = 25,
         events=np.array(tr.events), window=window, stride=stride,
         session_id=session_dir.name,
         session_type=session["session_type"],
-        guard_ms=guard_ms, warmup_s=warmup_s,
+        guard_ms=guard_ms, warmup_s=warmup_s, rate=rate,
     )
 
     return {
@@ -195,6 +207,9 @@ def main() -> int:
     ap.add_argument("--sibling-tenant", default=None, choices=["none", "mibench"],
                     help="only sessions with this sibling_tenant setting (absent = none)")
     ap.add_argument("--out", default=str(OUT), help="output dir for .npz")
+    ap.add_argument("--rate", action="store_true",
+                    help="scale each sample to counts per nominal interval, so late "
+                         "samples (sampling jitter) don't look like activity bursts")
     ap.add_argument("--window", type=int, default=50)
     ap.add_argument("--stride", type=int, default=25)
     ap.add_argument("--guard-ms", type=float, default=100.0)
@@ -229,7 +244,7 @@ def main() -> int:
     results = []
     for d in dirs:
         r = window_session(d, args.window, args.stride, args.guard_ms, args.warmup_s,
-                           out_dir=Path(args.out))
+                           out_dir=Path(args.out), rate=args.rate)
         if r:
             results.append(r)
 
