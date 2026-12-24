@@ -26,12 +26,27 @@ mistaken for a result.
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import os
 import sys
 from pathlib import Path
 
-import numpy as np
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# scikit-learn and XGBoost live in the repo's .venv, not the system Python. If
+# started with an interpreter that lacks them, restart under .venv right away
+# instead of failing after the dataset has been loaded.
+_VENV = REPO_ROOT / ".venv"
+if (__name__ == "__main__"
+        and any(importlib.util.find_spec(m) is None for m in ("sklearn", "xgboost"))
+        and (_VENV / "bin" / "python").exists()
+        and Path(sys.prefix).resolve() != _VENV.resolve()):
+    _py = str(_VENV / "bin" / "python")
+    print(f"note: restarting under {_py}", file=sys.stderr, flush=True)
+    os.execv(_py, [_py, *sys.argv])
+
+import numpy as np  # noqa: E402
+
 sys.path.insert(0, str(REPO_ROOT / "process"))
 import features as featmod  # noqa: E402
 
