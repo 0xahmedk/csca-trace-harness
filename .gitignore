@@ -37,3 +37,14 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+workloads/attack/fr_diag
+workloads/charac/prefetch_probe
+
+# Third-party papers (reading library) and thesis deliverables: never committed.
+knowledgebase/papers/
+reports/
+workloads/victim/aes_victim
+workloads/attack/pp_attacker
+workloads/victim/libaes_fr.so
+workloads/victim/fr_victim
+workloads/attack/fr_mastik

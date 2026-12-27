@@ -141,10 +141,16 @@ if PERF=$(csca_find_perf); then
     # how many events the PMU can actually carry at once.
     MUX_LIST=$(IFS=,; echo "${AVAIL[*]}")
     MUX_OUT=$("$PERF" stat -e "$MUX_LIST" -- sleep 0.3 2>&1)
-    FULL=0; PARTIAL=0; STARVED=0
+    FULL=0; PARTIAL=0; STARVED=0; MISSING=0
     for e in "${AVAIL[@]}"; do
       LINE=$(grep -F -- "$e" <<<"$MUX_OUT" | head -1)
-      [[ -n "$LINE" ]] || continue
+      # No line at all means perf produced no reading for this event. Counting
+      # it as nothing would let a blocked or unparsable run pass as "no
+      # multiplexing", so it is tallied and fails the check below.
+      if [[ -z "$LINE" ]] || ! grep -qE '^[[:space:]]*([0-9][0-9,.]*|<not counted>)' <<<"$LINE"; then
+        MISSING=$((MISSING+1)); note "  ${e}: no reading in perf output"
+        continue
+      fi
       if grep -q '<not counted>' <<<"$LINE"; then
         STARVED=$((STARVED+1)); note "  ${e}: 0% — never scheduled onto a counter"
       elif [[ "$LINE" =~ \(([0-9]+\.[0-9]+)%\) ]]; then
@@ -158,9 +164,11 @@ if PERF=$(csca_find_perf); then
         FULL=$((FULL+1)); note "  ${e}: 100%"
       fi
     done
-    printf '         => %d exact, %d scaled, %d starved (of %d requested)\n' \
-           "$FULL" "$PARTIAL" "$STARVED" "${#AVAIL[@]}"
-    if [[ $STARVED -gt 0 ]]; then
+    printf '         => %d exact, %d scaled, %d starved, %d no reading (of %d requested)\n' \
+           "$FULL" "$PARTIAL" "$STARVED" "$MISSING" "${#AVAIL[@]}"
+    if [[ $MISSING -gt 0 ]]; then
+      fail "${MISSING} counters produced no reading when requested together"
+    elif [[ $STARVED -gt 0 ]]; then
       warn "${STARVED} counters get zero counter time when all are requested together"
       act "Phase 1/2: select a subset that fits the PMU's counters exactly"
     elif [[ $PARTIAL -gt 0 ]]; then
@@ -238,7 +246,7 @@ note "cpu0 SMT siblings: $(cat /sys/devices/system/cpu/cpu0/topology/thread_sibl
 
 # ---------------------------------------------------------------- resources
 head_ 'Resources'
-DFREE=$(df -BG --output=avail /home/applivity 2>/dev/null | tail -1 | tr -dc '0-9')
+DFREE=$(df -BG --output=avail "$HERE" 2>/dev/null | tail -1 | tr -dc '0-9')
 note "free disk: ${DFREE:-?} GB   RAM: $(free -h 2>/dev/null | awk '/^Mem:/{print $2}')"
 if [[ -n "$DFREE" && "$DFREE" -lt 100 ]]; then
   warn "only ${DFREE} GB free; a full repeat matrix may not fit"

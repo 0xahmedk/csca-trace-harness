@@ -76,8 +76,23 @@ def label_windows(t_ns: list[int], session: dict, window: int, stride: int,
     return starts, labels, counts
 
 
+def is_standard_60s(session_dir: Path) -> bool:
+    """True for a standard-tools (external perfcollect) 60 s session — the P+P/F+R
+    matrix — excluding the 10 s validation runs and the old self-sampling pilot."""
+    sc = session_dir / "session.json"
+    if not sc.exists():
+        return False
+    try:
+        d = json.loads(sc.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (d.get("collection") == "external_perfcollect_on_victim_pid"
+            and float(d.get("duration_s", -1)) == 60.0)
+
+
 def window_session(session_dir: Path, window: int = 50, stride: int = 25,
-                   guard_ms: float = 100.0, warmup_s: float = 2.0) -> dict | None:
+                   guard_ms: float = 100.0, warmup_s: float = 2.0,
+                   out_dir: Path = OUT, rate: bool = False) -> dict | None:
     trace_path = session_dir / "counters.bin"
     sidecar_path = session_dir / "session.json"
     if not trace_path.exists() or not sidecar_path.exists():
@@ -99,18 +114,30 @@ def window_session(session_dir: Path, window: int = 50, stride: int = 25,
         return None
 
     cols = np.array([tr.column(ev) for ev in tr.events], dtype=np.int64).T  # (n, n_events)
+    if rate:
+        # Each value is a delta since the previous sample, so a late sample holds
+        # proportionally more of every count and looks like a burst. Scale each
+        # sample to counts per NOMINAL interval. dt is floored at half the nominal
+        # so an early sample right after a late one is not blown up.
+        nominal_ns = float(tr.header.get("interval_us", 50)) * 1000.0
+        t = np.asarray(tr.t_ns, dtype=np.int64)
+        dt = np.empty(len(t), dtype=np.float64)
+        dt[0] = nominal_ns
+        dt[1:] = t[1:] - t[:-1]
+        dt = np.maximum(dt, nominal_ns / 2)
+        cols = cols.astype(np.float64) * (nominal_ns / dt)[:, None]
     idx = np.array(starts)[:, None] + np.arange(window)[None, :]
     X = cols[idx].astype(np.float32)          # (n_windows, window, n_events)
     y = np.array(labels, dtype=np.int8)
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    out_path = OUT / f"{session_dir.name}.npz"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{session_dir.name}.npz"
     np.savez_compressed(
         out_path, X=X, y=y,
         events=np.array(tr.events), window=window, stride=stride,
         session_id=session_dir.name,
         session_type=session["session_type"],
-        guard_ms=guard_ms, warmup_s=warmup_s,
+        guard_ms=guard_ms, warmup_s=warmup_s, rate=rate,
     )
 
     return {
@@ -171,6 +198,18 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", action="append", default=[])
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--standard", action="store_true",
+                    help="only standard-tools 60 s sessions (the matrix)")
+    ap.add_argument("--name-contains", default=None,
+                    help="only sessions whose id contains this (e.g. _fr_ or _pp_)")
+    ap.add_argument("--co-tenant", default=None, choices=["none", "mibench"],
+                    help="only sessions with this co_tenant setting (absent = none)")
+    ap.add_argument("--sibling-tenant", default=None, choices=["none", "mibench"],
+                    help="only sessions with this sibling_tenant setting (absent = none)")
+    ap.add_argument("--out", default=str(OUT), help="output dir for .npz")
+    ap.add_argument("--rate", action="store_true",
+                    help="scale each sample to counts per nominal interval, so late "
+                         "samples (sampling jitter) don't look like activity bursts")
     ap.add_argument("--window", type=int, default=50)
     ap.add_argument("--stride", type=int, default=25)
     ap.add_argument("--guard-ms", type=float, default=100.0)
@@ -185,13 +224,27 @@ def main() -> int:
             return 1
         dirs = sorted(p for p in RAW.iterdir()
                       if p.is_dir() and (p / "counters.bin").exists())
+        if args.standard:
+            dirs = [d for d in dirs if is_standard_60s(d)]
+    if args.name_contains:
+        dirs = [d for d in dirs if args.name_contains in d.name]
+    def field_of(d: Path, key: str) -> str:
+        try:
+            return json.loads((d / "session.json").read_text()).get(key) or "none"
+        except (OSError, json.JSONDecodeError):
+            return "none"
+    if args.co_tenant:
+        dirs = [d for d in dirs if field_of(d, "co_tenant") == args.co_tenant]
+    if args.sibling_tenant:
+        dirs = [d for d in dirs if field_of(d, "sibling_tenant") == args.sibling_tenant]
     if not dirs:
         print("no sessions found under data/raw/")
         return 1
 
     results = []
     for d in dirs:
-        r = window_session(d, args.window, args.stride, args.guard_ms, args.warmup_s)
+        r = window_session(d, args.window, args.stride, args.guard_ms, args.warmup_s,
+                           out_dir=Path(args.out), rate=args.rate)
         if r:
             results.append(r)
 
@@ -200,7 +253,7 @@ def main() -> int:
         return 1
 
     summarise(results)
-    print(f"\nwrote {len(results)} file(s) to {OUT}")
+    print(f"\nwrote {len(results)} file(s) to {args.out}")
     return 0
 
 

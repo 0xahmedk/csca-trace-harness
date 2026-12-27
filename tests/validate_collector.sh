@@ -10,7 +10,7 @@
 # So: run the same deterministic workload twice, measure it once with perf stat
 # and once with perfcollect, and require the totals to agree.
 #
-# Usage: tests/validate_collector.sh [--cpu N] [--passes N]
+# Usage: tests/validate_collector.sh [--cpu N] [--passes N] [--events a,b,...]
 
 set -uo pipefail
 
@@ -31,11 +31,21 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --cpu) CPU="$2"; shift 2 ;;
     --passes) PASSES="$2"; shift 2 ;;
+    --events) EVENTS="$2"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
-EVENTS="cache-references,cache-misses,cpu-cycles,instructions,branches,branch-misses"
+# Validate the set this host will actually record. The six-counter fallback is
+# the Zen 2 set, used only when resolve.py has not run here.
+if [[ -z "${EVENTS:-}" ]]; then
+  EVENTS=$(python3 - "$REPO/profiles/$(hostname).resolved.yaml" <<'PY' 2>/dev/null
+import sys, yaml
+print(",".join(yaml.safe_load(open(sys.argv[1]))["v1_feature_set"]))
+PY
+  ) || EVENTS=""
+  [[ -n "$EVENTS" ]] || EVENTS="cache-references,cache-misses,cpu-cycles,instructions,branches,branch-misses"
+fi
 WL="$REPO/workloads/charac/memwalk"
 COLL="$REPO/collector/perfcollect"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/csca-validate.XXXXXX")
@@ -74,10 +84,9 @@ wait "$WL_PID" 2>/dev/null || true
 # ---------------------------------------------------------------- compare
 echo
 echo "== Comparison =="
-python3 - "$OUT/stat.txt" "$OUT/trace.bin" "$EVENTS" "$TOLERANCE" <<'PY'
-import sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[0]))
-sys.path.insert(0, "/home/applivity/ahmedk/msai/midterm/csca-dataset/process")
+CSCA_REPO="$REPO" python3 - "$OUT/stat.txt" "$OUT/trace.bin" "$EVENTS" "$TOLERANCE" <<'PY'
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["CSCA_REPO"], "process"))
 from trace_io import read_trace
 
 stat_path, bin_path, events_csv, tol = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
@@ -95,8 +104,9 @@ for line in open(stat_path):
 tr = read_trace(bin_path)
 tot = tr.totals()
 
-print(f"trace: {tr.n_samples} samples, {tr.n_events} events, "
-      f"{tr.intervals_ns() and sum(tr.intervals_ns())/len(tr.intervals_ns())/1000:.1f} us mean interval")
+iv = tr.intervals_ns()
+mean_us = (sum(iv) / len(iv) / 1000) if len(iv) else 0.0
+print(f"trace: {tr.n_samples} samples, {tr.n_events} events, {mean_us:.1f} us mean interval")
 print()
 print(f"{'counter':<20} {'perf stat':>16} {'perfcollect':>16} {'delta':>9}  verdict")
 print(f"{'-'*20} {'-'*16} {'-'*16} {'-'*9}  {'-'*8}")

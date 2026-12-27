@@ -95,3 +95,52 @@ unrelated activity before it is timed, so more entries look fast. 2 000 iteratio
   keeps the harness buildable anywhere with nothing but a compiler, and it had to
   be tunable to this machine's prefetchers — which a black-box toolkit would not
   have allowed.
+
+---
+
+## Re-establishing the primitive on Intel Tiger Lake (2026-11-29)
+
+Host `zbook`, i7-11850H (Tiger Lake, model 141). As the AMD notes above predicted,
+the parameters did not carry over. `--selftest` on the ported code scored **2.6 %**,
+barely above chance.
+
+The failure was diagnosed, not guessed, with two new characterisation tools:
+
+- `workloads/attack/fr_diag` (`scripts/attack_diag.sh`) — flushes all lines,
+  touches one, and reports the full reload-latency distribution instead of a
+  single guess. It showed the touched line reliably fast (~45 cyc vs ~220 cyc
+  mean) but **~53 other lines tied at the reload floor**: the hardware prefetcher
+  was refilling half the probe table between the flush and the reload.
+- `workloads/charac/prefetch_probe` (`make -C workloads/charac probes`) — sweeps
+  entry spacing and layout on its own buffer (no victim) and counts lines tied at
+  the floor. Result:
+
+  | layout | lines tied at floor | argmin recovers touched line |
+  |---|---|---|
+  | contiguous, 512 B stride (AMD value) | ~2, but touched line only rank ~2 | ~6 % |
+  | contiguous, 1024–2048 B | 29–31 | ~5 % |
+  | **contiguous, 4096 B (one page)** | **1** | **~100 %** |
+  | scatter, one line per page | 1 | ~100 % |
+
+The L2 streamer on this part reaches across the 512-byte spacing that sufficed on
+Zen 2; at 512 B some prefetched lines read *faster* than the genuinely cached one,
+so even a correct flush loses. One entry per **4 KB page** gives the streamer no
+run of lines to lock onto.
+
+**The MSR route was blocked.** Disabling the hardware prefetchers via MSR `0x1A4`
+is the textbook fix, but this host has Secure Boot enabled, so the kernel runs in
+`integrity` lockdown and refuses all MSR writes (`wrmsr` → `EPERM`) even as root.
+`scripts/prefetch_ctl.sh` can still read the MSR and would set it on a host without
+lockdown, but defeating the prefetcher in the probe *layout* is what makes the
+harness portable. The change is therefore in `CSCA_STRIDE` (512 → 4096 in
+`workloads/common/csca_shm.h`), which both victim and attacker inherit.
+
+After the change, `--selftest` scores **100.0 %** (97 450 / 97 493 rounds, fastest
+line 57 cyc, slowest 5064 cyc).
+
+Caveat still open: a 4 KB stride maps every probe entry to the same cache set. The
+microbenchmark floor is clean because Flush+Reload times each line individually,
+but this was verified only with a self-touch (`--selftest`), not yet against a
+running victim. Confirm with a real benign+attack pair before trusting it for the
+dataset; if set conflicts show up, `prefetch_probe`'s scatter layout is the
+drop-in replacement.

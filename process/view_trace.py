@@ -87,8 +87,11 @@ def show_overview(trace: Path, side: Path | None) -> dict | None:
         print(f"  episodes      {len(session['episodes'])}")
         t0 = tr.t_ns[0]
         for e in session["episodes"]:
-            print(f"    #{e['index']}  +{(e['start_ns']-t0)/1e9:.2f}s .. "
-                  f"+{(e['end_ns']-t0)/1e9:.2f}s  {e.get('attack')}"
+            # int() on both sides: t_ns is uint64, and an episode start equal to
+            # the header t_start sits one sample-interval before the first sample,
+            # which would underflow an unsigned subtraction.
+            print(f"    #{e['index']}  +{(int(e['start_ns'])-int(t0))/1e9:.2f}s .. "
+                  f"+{(int(e['end_ns'])-int(t0))/1e9:.2f}s  {e.get('attack')}"
                   + (f"  hit {e['hit_rate_pct']}%" if e.get("hit_rate_pct") is not None else ""))
 
     print(f"\n  {'counter':<22} {'total':>16} {'mean':>10} {'median':>9} {'p99':>10} {'max':>12}")

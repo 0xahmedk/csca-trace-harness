@@ -26,7 +26,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from csca_common import (  # noqa: E402
     REPO_ROOT, Logger, find_perf, llc_groups, perf_version, probe_event,
-    probe_group, read_int, read_text, sh,
+    fit_group, probe_group, read_int, read_text, sh,
 )
 
 # Ordered by the base paper's ranking; used to measure how many counters the PMU
@@ -163,12 +163,23 @@ def perf_section(log: Logger) -> dict:
     if missing:
         log.kv("not present on this PMU", ", ".join(missing))
 
-    group = probe_group(perf, supported)
-    exact = [e for e, p in group.items() if p is not None and p >= 99.5]
-    scaled = [e for e, p in group.items() if p is not None and p < 99.5]
-    starved = [e for e, p in group.items() if p is None]
-    log.kv("group probe", f"{len(exact)} exact, {len(scaled)} scaled, "
-                          f"{len(starved)} starved (of {len(supported)})")
+    # Capacity comes from a real scheduling group filled in rank order. An
+    # ungrouped run of every event is multiplexed, and which events then get full
+    # time is decided by the kernel's rotation -- on Intel that dropped ranks 1
+    # and 2 while counters were still free.
+    exact = fit_group(perf, supported)
+    starved = [e for e in supported if e not in exact]
+    log.kv("rank-order group fit", f"{len(exact)} fit together (of {len(supported)})")
+    if starved:
+        log.kv("do not fit alongside higher ranks", ", ".join(starved))
+
+    mux = probe_group(perf, supported)
+    mux_exact = [e for e, p in mux.items() if p is not None and p >= 99.5]
+    mux_scaled = [e for e, p in mux.items() if p is not None and p < 99.5]
+    mux_starved = [e for e, p in mux.items() if p is None]
+    log.kv("ungrouped run, informational",
+           f"{len(mux_exact)} full time, {len(mux_scaled)} scaled, "
+           f"{len(mux_starved)} never scheduled")
 
     return {
         "path": perf,
@@ -181,16 +192,19 @@ def perf_section(log: Logger) -> dict:
             "probe_list_size": len(CAPACITY_PROBE),
             "names_supported": len(supported),
             "simultaneous_exact": len(exact),
-            "simultaneous_scaled": len(scaled),
-            "simultaneous_starved": len(starved),
             "events_with_full_counter_time": exact,
-            "events_scaled": scaled,
-            "events_never_scheduled": starved,
+            "events_not_fitting": starved,
+            "ungrouped_run": {
+                "full_time": mux_exact,
+                "scaled": mux_scaled,
+                "never_scheduled": mux_starved,
+            },
             "note": (
-                "Measured with a single perf stat group over the whole probe list. "
-                "A counter that is never scheduled returns NO data, not scaled "
-                "data; a scaled counter returns an estimate. Feature selection must "
-                "respect simultaneous_exact."
+                "events_with_full_counter_time is the largest prefix-greedy set of "
+                "the probe list (base paper rank order) that counts as one perf "
+                "scheduling group. ungrouped_run is every event multiplexed "
+                "together; it shows rotation, not capacity, and must not drive "
+                "feature selection."
             ),
         },
     }
